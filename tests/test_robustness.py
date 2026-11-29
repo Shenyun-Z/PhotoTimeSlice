@@ -1,5 +1,6 @@
 """健壮性测试：损坏文件、解压炸弹、超大图等异常输入的报错是否清晰。"""
 import os
+import warnings
 
 import pytest
 from PIL import Image
@@ -28,6 +29,35 @@ def test_decompression_bomb_is_rejected_with_hint(tmp_path):
         assert "huge.png" in str(exc.value)
     finally:
         Image.MAX_IMAGE_PIXELS = old_limit
+
+
+def test_pixel_limit_between_1x_and_2x_is_rejected(tmp_path):
+    """Pillow 在 1~2 倍上限之间只发 Warning（默认被忽略），这里必须自行拦截。"""
+    mid = tmp_path / "mid.png"
+    Image.new("RGB", (400, 400)).save(mid)  # 160000 px
+
+    old_limit = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = 120000  # 仅超 1 倍、不足 2 倍
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with pytest.raises(RuntimeError) as exc:
+                utils.open_image_single(mid)
+        assert "mid.png" in str(exc.value)
+    finally:
+        Image.MAX_IMAGE_PIXELS = old_limit
+
+
+def test_long_basename_still_saves(make_photos, tmp_path):
+    """超长基础名不应导致写入失败（回归 [Errno 36]）。"""
+    import cli
+
+    folder = make_photos(n=2, size=(120, 90), dir_name="longname")
+    out = tmp_path / "out_long"
+    saved = cli.run_timeslice(str(folder), str(out), "vertical",
+                              output_basename="长" * 150, extension="png")
+    assert os.path.exists(saved)
+    assert len(os.path.basename(saved).encode("utf-8")) <= 200
 
 
 def test_load_images_error_message_mentions_dir(tmp_path):

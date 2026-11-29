@@ -13,12 +13,38 @@ is_frozen = getattr(sys, 'frozen', False)
 # 文件名非法字符（Windows：\ / : * ? " < > | 及控制字符）
 ILLEGAL_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
 
+# 基础文件名长度上限（字符数 / UTF-8 字节数），为时间戳、切片类型与扩展名留出余量
+MAX_FILENAME_CHARS = 80
+MAX_FILENAME_BYTES = 150
+
 # Windows 保留设备名，单独作为文件名时保存会失败（#3）
 WINDOWS_RESERVED_NAMES = {
     'CON', 'PRN', 'AUX', 'NUL',
     'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
     'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
 }
+
+
+def truncate_filename(name: str, max_chars: int = MAX_FILENAME_CHARS,
+                      max_bytes: int = MAX_FILENAME_BYTES) -> str:
+    """按字符数与 UTF-8 字节数截断名称，避免超出文件系统上限（Errno 36）。
+
+    ext4/APFS 等常见文件系统的单个文件名字节上限为 255，中文等非 ASCII 字符
+    在 UTF-8 下占 3 字节，只按字符数截断仍可能超限，因此这里同时限制字节数。
+    截断点始终落在完整字符边界上，不会切出半个字符。
+    """
+    if len(name) > max_chars:
+        name = name[:max_chars]
+    raw = name.encode('utf-8')
+    if len(raw) <= max_bytes:
+        return name
+    raw = raw[:max_bytes]
+    while raw:
+        try:
+            return raw.decode('utf-8')
+        except UnicodeDecodeError:
+            raw = raw[:-1]
+    return ""
 
 
 def sanitize_filename(name: str) -> str:
@@ -29,6 +55,8 @@ def sanitize_filename(name: str) -> str:
     stem = name.split('.', 1)[0] if name else ''
     if stem.upper() in WINDOWS_RESERVED_NAMES:
         name = f"{name}_"
+    # 限制长度：基础名后面还要拼时间戳 / 切片类型 / 扩展名
+    name = truncate_filename(name).strip('. ')
     return name or "timeslice"
 
 
@@ -95,6 +123,17 @@ def open_image_single(path: Union[str, Path], lang: str = 'en') -> Image.Image:
             raise ImportError(translator.tr("请安装rawpy库以处理RAW格式: pip install rawpy"))
     try:
         img = Image.open(path)
+        # 解码前先按像素上限做安全检查：Pillow 只在超过 2 倍上限时抛
+        # DecompressionBombError，1~2 倍之间仅有 Warning（默认被忽略），
+        # 图像仍会被完整解码进内存。这里在 load() 之前自行拦截，避免内存被吃满。
+        limit = Image.MAX_IMAGE_PIXELS
+        if limit is not None:
+            width, height = img.size
+            if width * height > limit:
+                img.close()
+                raise RuntimeError(
+                    f"{translator.tr('图片像素总数超出安全上限，已拒绝加载')}: {path} "
+                    f"(max {limit} px)")
         img.load()  # 强制读取像素数据，尽早暴露损坏文件
         # 按 EXIF Orientation 摆正方向：手机竖拍照片常以横向像素 + 方向标记存储，
         # 不处理会导致切片里出现“躺着”的照片（仅在标记非 1 时才复制，避免无谓内存开销）
@@ -105,6 +144,9 @@ def open_image_single(path: Union[str, Path], lang: str = 'en') -> Image.Image:
         if orientation not in (None, 1):
             img = ImageOps.exif_transpose(img)
         return img
+    except RuntimeError:
+        # 上面已给出明确提示（像素超限等），不要再被下面的通用分支二次包装
+        raise
     except (Image.DecompressionBombError, Image.DecompressionBombWarning):
         # 超大图 / 解压炸弹：给出明确提示，避免抛出难以理解的 Pillow 内部异常
         raise RuntimeError(

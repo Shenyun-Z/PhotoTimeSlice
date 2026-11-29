@@ -55,3 +55,19 @@ def test_translator_cached_per_language():
     b = get_translator("zh_CN")
     assert a is b
     assert get_translator("en").tr("张图片") == "images"
+
+
+@pytest.mark.parametrize("raw", [
+    "../../etc/passwd", "..%2f", "", None, "zh/../../x", "en;rm -rf /",
+])
+def test_language_code_is_sanitized(raw):
+    """语言代码会被拼进语言包路径，非法值必须回退英文而不是逃出 languages 目录。"""
+    from i18n import DEFAULT_LANG, normalize_lang
+    assert normalize_lang(raw) == DEFAULT_LANG
+
+
+def test_language_code_accepts_valid_codes():
+    from i18n import normalize_lang
+    assert normalize_lang("zh_CN") == "zh_CN"
+    assert normalize_lang("pt_BR") == "pt_BR"
+    assert normalize_lang(" en ") == "en"

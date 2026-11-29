@@ -52,6 +52,24 @@ def test_sanitize_filename(raw, expected):
     assert utils.sanitize_filename(raw) == expected
 
 
+def test_sanitize_filename_caps_length():
+    """超长基础名必须被截断，否则拼上时间戳/类型后会触发 [Errno 36] 文件名过长。"""
+    name = utils.sanitize_filename("长" * 150)
+    assert 0 < len(name.encode("utf-8")) <= utils.MAX_FILENAME_BYTES
+    assert len(name) <= utils.MAX_FILENAME_CHARS
+    # 截断点落在完整字符边界上
+    assert name == "长" * len(name)
+
+
+def test_truncate_filename_keeps_ascii_intact():
+    assert utils.truncate_filename("abc", max_chars=10, max_bytes=10) == "abc"
+    mixed = utils.truncate_filename("ab中文cd", max_chars=10, max_bytes=9)
+    assert mixed == "ab中文c"
+    # 8 字节恰好落在“文”之后，再少 1 字节则应退回整字符
+    assert utils.truncate_filename("ab中文cd", max_chars=10, max_bytes=8) == "ab中文"
+    assert utils.truncate_filename("ab中文cd", max_chars=10, max_bytes=7) == "ab中"
+
+
 def test_fit_image_strategies():
     src = Image.new("RGB", (400, 300))
     assert utils.fit_image(src, (200, 200), utils.FIT_STRETCH).size == (200, 200)

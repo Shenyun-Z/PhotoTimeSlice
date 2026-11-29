@@ -1,8 +1,20 @@
 import json
 import os
+import re
 import sys
 from functools import lru_cache
-from pathlib import Path
+
+# 语言代码白名单：形如 en / zh / zh_CN / pt_BR。
+# lang 会被拼进语言包路径（languages/<lang>.locpak），不做校验就允许
+# "../../x" 之类的取值把路径逃出 languages 目录（任意 *.locpak 读取）。
+LANG_CODE_PATTERN = re.compile(r'^[A-Za-z]{2,3}(?:_[A-Za-z0-9]{2,4})?$')
+DEFAULT_LANG = 'en'
+
+
+def normalize_lang(lang) -> str:
+    """校验语言代码，非法值统一回退到英文"""
+    code = str(lang or '').strip()
+    return code if LANG_CODE_PATTERN.match(code) else DEFAULT_LANG
 
 
 def get_base_path():
@@ -18,8 +30,9 @@ def get_base_path():
 
 class Translator:
     def __init__(self, lang='en'):
+        self.lang = normalize_lang(lang)
         self.translations = {}
-        self.load_translations(lang)
+        self.load_translations(self.lang)
 
     def load_translations(self, lang):
         """加载Windows系统的翻译文件"""
@@ -53,10 +66,14 @@ class Translator:
 
 
 @lru_cache(maxsize=8)
+def _cached_translator(lang: str) -> Translator:
+    return Translator(lang)
+
+
 def get_translator(lang: str = 'en') -> Translator:
-    """获取按语言缓存的翻译器。
+    """获取按语言缓存的翻译器（语言代码先归一化，再取缓存）。
 
     语言包是静态 JSON，每张图片重复构造 Translator 会造成大量冗余磁盘 I/O
     （实测 150 张图约 58% 的耗时）。按 lang 缓存后只解析一次。
     """
-    return Translator(lang)
+    return _cached_translator(normalize_lang(lang))

@@ -40,8 +40,7 @@ def create_elliptical_sector_slice(images: ImageSource, linear: bool = False,
             center_x + current_a, center_y + current_b
         ]
 
-        mask = Image.new('L', (img_w, img_h))
-        mask_draw = ImageDraw.Draw(mask)
+        mask_draw.rectangle([0, 0, img_w, img_h], fill=0)
         mask_draw.pieslice(ellipse_bbox, start_angle, end_angle, fill=255)
         result.paste(src_img, (0, 0), mask)
 
