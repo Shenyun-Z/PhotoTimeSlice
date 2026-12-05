@@ -35,7 +35,14 @@ class Translator:
         self.load_translations(self.lang)
 
     def load_translations(self, lang):
-        """加载Windows系统的翻译文件"""
+        """加载Windows系统的翻译文件
+
+        入口处再做一次语言代码归一化：本方法也允许外部直接调用
+        （GUI 用 QSettings 里的语言值直接调），不归一化的话
+        ``lang="../../x"`` 这类取值仍会把语言包路径拼到 languages 目录之外。
+        """
+        lang = normalize_lang(lang)
+        self.lang = lang
         try:
             base_path = get_base_path()
             lang_file = os.path.join(base_path, "languages", f"{lang}.locpak")

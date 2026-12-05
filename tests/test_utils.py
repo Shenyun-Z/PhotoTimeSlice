@@ -136,3 +136,17 @@ def test_exif_orientation_is_applied(tmp_path):
 def test_no_orientation_tag_keeps_size(make_photos):
     folder = make_photos(n=1, size=(240, 180))
     assert utils.open_image_single(utils.get_sorted_image_paths(folder)[0]).size == (240, 180)
+
+
+def test_output_marker_and_skip_generated(make_photos, tmp_path):
+    """成品带 EXIF Software 标记；skip_generated 时不应被当作素材。"""
+    import cli
+
+    folder = make_photos(n=2, size=(80, 60), dir_name="marked")
+    saved = cli.run_timeslice(str(folder), str(tmp_path / "out_marked"), "vertical",
+                              extension="png")
+    assert utils.is_generated_output(saved) is True
+    assert utils.is_generated_output(utils.get_sorted_image_paths(folder)[0]) is False
+    out_paths = utils.get_sorted_image_paths(tmp_path / "out_marked")
+    assert utils.get_sorted_image_paths(tmp_path / "out_marked", skip_generated=True) == []
+    assert len(out_paths) == 1

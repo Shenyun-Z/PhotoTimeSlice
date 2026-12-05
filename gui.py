@@ -212,7 +212,9 @@ class PreviewWorker(QThread):
             max_images = self.params.get('max_images', 8)
             preview_max_side = self.params.get('preview_max_side', 320)
 
-            paths = get_sorted_image_paths(input_dir, sort_by, reverse)
+            paths = get_sorted_image_paths(
+                input_dir, sort_by, reverse,
+                skip_generated=self.params.get('skip_generated', False))
             paths = paths[:max_images]
             if not paths:
                 raise Exception("no images")
@@ -272,18 +274,20 @@ class TimestampComputeWorker(QThread):
     """后台时间戳计算线程：扫描目录读 EXIF 属 I/O 操作，移出主线程避免阻塞 GUI"""
     computed = pyqtSignal(tuple, object)  # (cache_key, timestamp_str or None)
 
-    def __init__(self, source, input_dir, sort_by, reverse, parent=None):
+    def __init__(self, source, input_dir, sort_by, reverse, skip_generated=False, parent=None):
         super().__init__(parent)
         self.source = source
         self.input_dir = input_dir
         self.sort_by = sort_by
         self.reverse = reverse
-        self.cache_key = (source, input_dir, sort_by, reverse)
+        self.skip_generated = skip_generated
+        self.cache_key = (source, input_dir, sort_by, reverse, skip_generated)
 
     def run(self):
         try:
             from utils import compute_timestamp
-            ts = compute_timestamp(self.source, self.input_dir, self.sort_by, self.reverse)
+            ts = compute_timestamp(self.source, self.input_dir, self.sort_by, self.reverse,
+                                   skip_generated=self.skip_generated)
             self.computed.emit(self.cache_key, ts)
         except Exception:
             # 计算失败不阻断 UI，交回主线程显示占位符
@@ -1167,7 +1171,8 @@ class TimesliceGUI(QMainWindow):
         if include_timestamp:
             source = self._l_timestamp_source.get(self.timestamp_source_combo.currentText(), "composition")
             # 时间戳完全异步化：先查缓存，未命中则显示占位符并调度后台计算
-            cache_key = (source, self.input_dir_edit.text(), sort_by, self.reverse_check.isChecked())
+            cache_key = (source, self.input_dir_edit.text(), sort_by,
+                         self.reverse_check.isChecked(), self._same_input_output_dir())
             ts = self._timestamp_cache.get(cache_key)
             if ts is None:
                 ts = "YYYYMMDD_HHMMSS"  # 占位符，后台算完后自动刷新
@@ -1241,7 +1246,9 @@ class TimesliceGUI(QMainWindow):
         source, cache_key = self._ts_pending_key
         self._ts_pending_key = None
         input_dir, sort_by, reverse = cache_key[1], cache_key[2], cache_key[3]
-        self._ts_worker = TimestampComputeWorker(source, input_dir, sort_by, reverse, self)
+        skip_generated = cache_key[4] if len(cache_key) > 4 else False
+        self._ts_worker = TimestampComputeWorker(source, input_dir, sort_by, reverse,
+                                                 skip_generated, self)
         self._ts_worker.computed.connect(self._on_timestamp_computed)
         self._ts_worker.start()
 
@@ -1453,10 +1460,23 @@ class TimesliceGUI(QMainWindow):
             self.output_dir_edit.setText(dir_path)
 
     # ---------- 实时预览 ----------
+    def _same_input_output_dir(self):
+        """输入目录与输出目录是否为同一目录（是则需排除本工具生成的成品）"""
+        import os as _os
+        inp = self.input_dir_edit.text().strip()
+        out = self.output_dir_edit.text().strip()
+        if not inp or not out:
+            return False
+        try:
+            return _os.path.realpath(inp) == _os.path.realpath(out)
+        except OSError:
+            return False
+
     def _get_current_preview_params(self):
         """收集当前参数用于预览"""
         return {
             'input_dir': self.input_dir_edit.text(),
+            'skip_generated': self._same_input_output_dir(),
             'slice_type': self._l_slice_type.get(self.type_combo.currentText(), "vertical"),
             'position': self._l_position.get(self.position_combo.currentText(), "center"),
             'linear': self.linear_switch.isChecked(),

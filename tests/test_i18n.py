@@ -71,3 +71,12 @@ def test_language_code_accepts_valid_codes():
     assert normalize_lang("zh_CN") == "zh_CN"
     assert normalize_lang("pt_BR") == "pt_BR"
     assert normalize_lang(" en ") == "en"
+
+
+def test_load_translations_normalizes_language():
+    """GUI 会直接用设置里的语言值调用 load_translations，入口必须归一化。"""
+    from i18n import Translator
+    t = Translator("zh_CN")
+    t.load_translations("../../etc/passwd")
+    assert t.lang == "en"
+    assert t.tr("垂直切片") == "Vertical Slice"

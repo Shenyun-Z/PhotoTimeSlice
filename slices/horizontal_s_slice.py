@@ -110,8 +110,12 @@ def create_horizontal_s_slice(images: ImageSource, position: str = "center", lin
             # 同一位置：从照片 i 裁出固定源位置的横条，逐列重采样到 S 形区域。
             # region_img 已按逐行精确边界裁剪（区域外为黑），其边界与 S 形 mask
             # 存在 ±1px 多边形舍入偏差，若再叠加 mask 会把黑区带进来，故直接 paste。
-            y0 = int(sample_y)
-            y1 = int(sample_y + strip_h)
+            # 条带取整后至少保留 1 像素：图片很矮而张数很多时（如 10px 高配 40 张），
+            # 条带高会取整成 0，crop 出空数组导致重采样越界崩溃
+            y0 = max(0, min(int(sample_y), img_h - 1))
+            y1 = min(int(sample_y + strip_h), img_h)
+            if y1 <= y0:
+                y1 = min(y0 + 1, img_h)
             strip = img.crop((0, y0, img_w, y1))
             strip_arr = np.asarray(strip.convert('RGB'), dtype=np.uint8)
             x_full = np.arange(img_w, dtype=np.float64)

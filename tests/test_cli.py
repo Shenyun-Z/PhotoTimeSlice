@@ -95,3 +95,23 @@ def test_filename_pieces(make_photos, out_dir):
 def test_generate_output_filename_sanitizes_base():
     name = cli.generate_output_filename("a/b", False, False, "vertical", "jpg")
     assert name == "a_b.jpg"
+
+
+def test_same_input_output_dir_ignores_previous_output(make_photos, tmp_path):
+    """输出目录与输入目录相同时，不能把上次生成的成品当成素材再切一次。"""
+    folder = make_photos(n=3, size=(150, 120), dir_name="same")
+    first = cli.run_timeslice(str(folder), str(folder), "vertical", extension="png")
+    second = cli.run_timeslice(str(folder), str(folder), "vertical", extension="png")
+    assert first != second
+    with Image.open(first) as a, Image.open(second) as b:
+        assert a.size == (150, 120)
+        assert list(a.getdata()) == list(b.getdata())
+
+
+def test_output_carries_software_marker(make_photos, out_dir):
+    from utils import GENERATOR_SOFTWARE, SOFTWARE_TAG
+
+    folder = make_photos(n=2)
+    path = cli.run_timeslice(str(folder), str(out_dir), "vertical", extension="png")
+    with Image.open(path) as img:
+        assert img.getexif().get(SOFTWARE_TAG) == GENERATOR_SOFTWARE

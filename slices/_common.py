@@ -1,4 +1,5 @@
 from itertools import chain
+import math
 from typing import Callable, Iterable, Iterator, List, Optional, Tuple, Union
 
 from PIL import Image
@@ -7,6 +8,22 @@ from PIL import Image
 ImageSource = Union[Iterable[Image.Image], List[Image.Image]]
 # 进度回调：处理完第 current 张时调用
 ProgressCallback = Optional[Callable[[int], None]]
+
+
+def parse_position_fraction(position, default: float = 0.5) -> float:
+    """把位置参数解析为 0.0~1.0 的比例，无法解析时回退 default。
+
+    条带类切片的位置既接受 "left"/"center"/"right" 这类关键字，也接受
+    0.0~1.0 的数值（含数字字符串）。None、空串、"nan"/"inf" 等取值一律
+    回退默认位置，避免 float() 抛 TypeError/OverflowError 直接中断出图。
+    """
+    try:
+        value = float(position)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(value):
+        return default
+    return min(1.0, max(0.0, value))
 
 
 def iter_with_count(images: ImageSource, num_images: Optional[int] = None

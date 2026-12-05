@@ -2,7 +2,7 @@ from typing import Optional
 
 from PIL import Image
 
-from ._common import ImageSource, ProgressCallback, iter_with_count
+from ._common import ImageSource, ProgressCallback, iter_with_count, parse_position_fraction
 
 
 def create_vertical_slice(images: ImageSource, position: str, linear: bool = False,
@@ -28,14 +28,11 @@ def create_vertical_slice(images: ImageSource, position: str, linear: bool = Fal
                 crop_x = 0
             elif position == "right":
                 crop_x = img_w - strip_w
-            elif position == "center":
-                crop_x = (img_w - strip_w) // 2
             else:
-                try:
-                    pos = float(position)
-                    crop_x = int((img_w - strip_w) * pos)
-                except ValueError:
-                    crop_x = (img_w - strip_w) // 2
+                # center / 0.0~1.0 数值 / 非法值（None、空串等）统一走比例解析，
+                # 非法值回退居中，不再因 float() 抛 TypeError 中断出图
+                fraction = parse_position_fraction(position)
+                crop_x = int((img_w - strip_w) * fraction)
 
         crop_x = max(0, min(crop_x, img_w - strip_w))
         strip = img.crop((crop_x, 0, crop_x + strip_w, img_h))

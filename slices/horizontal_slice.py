@@ -2,7 +2,7 @@ from typing import Optional
 
 from PIL import Image
 
-from ._common import ImageSource, ProgressCallback, iter_with_count
+from ._common import ImageSource, ProgressCallback, iter_with_count, parse_position_fraction
 
 
 def create_horizontal_slice(images: ImageSource, position: str, linear: bool = False,
@@ -28,14 +28,11 @@ def create_horizontal_slice(images: ImageSource, position: str, linear: bool = F
                 crop_y = 0
             elif position == "bottom":
                 crop_y = img_h - strip_h
-            elif position == "center":
-                crop_y = (img_h - strip_h) // 2
             else:
-                try:
-                    pos = float(position)
-                    crop_y = int((img_h - strip_h) * pos)
-                except ValueError:
-                    crop_y = (img_h - strip_h) // 2
+                # center / 0.0~1.0 数值 / 非法值（None、空串等）统一走比例解析，
+                # 非法值回退居中，不再因 float() 抛 TypeError 中断出图
+                fraction = parse_position_fraction(position)
+                crop_y = int((img_h - strip_h) * fraction)
 
         crop_y = max(0, min(crop_y, img_h - strip_h))
         strip = img.crop((0, crop_y, img_w, crop_y + strip_h))

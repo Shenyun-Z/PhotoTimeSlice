@@ -115,3 +115,30 @@ def test_progress_callback_called_per_image():
     calls = []
     create_vertical_slice(imgs(), position="center", progress_callback=calls.append)
     assert calls == list(range(1, N + 1))
+
+
+@pytest.mark.parametrize("bad_position", [None, "", "middle", "nan", "inf", [], 1.5, -0.5])
+@pytest.mark.parametrize("fn", [create_vertical_slice, create_horizontal_slice])
+def test_invalid_position_falls_back_to_center(fn, bad_position):
+    """位置参数非法（None / 乱码 / 非有限值）时回退居中，不能抛异常中断出图。"""
+    out = fn(imgs(), position=bad_position)
+    assert out.size == (W, H)
+    arr = np.asarray(out.convert("RGB"))
+    assert int((arr.sum(axis=2) == 0).sum()) == 0
+
+
+def test_position_fraction_helper():
+    assert _common.parse_position_fraction("0.25") == pytest.approx(0.25)
+    assert _common.parse_position_fraction(2.0) == 1.0
+    assert _common.parse_position_fraction(-3) == 0.0
+    assert _common.parse_position_fraction(None) == 0.5
+    assert _common.parse_position_fraction("nan") == 0.5
+    assert _common.parse_position_fraction(object(), default=0.3) == 0.3
+
+
+@pytest.mark.parametrize("fn", [create_vertical_s_slice, create_horizontal_s_slice])
+def test_s_curve_survives_zero_size_strip(fn):
+    """图片很小而张数很多时条带取整为 0，不能越界崩溃（回归 IndexError）。"""
+    tiny = [Image.new("RGB", (9, 7), COLORS[i % len(COLORS)]) for i in range(40)]
+    out = fn(tiny, position="center")
+    assert out.size == (9, 7)

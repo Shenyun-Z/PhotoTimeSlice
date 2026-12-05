@@ -101,6 +101,29 @@ IMAGE_EXTENSIONS = ["*" + suffix for suffix in IMAGE_SUFFIXES]
 # RAW 格式后缀（需 rawpy 支持）
 RAW_SUFFIXES = {'.nef', '.dng', '.cr2', '.cr3', '.arw', '.raf', '.orf', '.rw2'}
 
+# 成品标记：写入 EXIF Software 字段，用于识别“本工具生成的成品”。
+# 输出目录与输入目录相同时，靠它把上次生成的成品排除掉，避免成品被当成
+# 素材再切一次（第二次出图里会混入上一版成品的条带）。
+GENERATOR_SOFTWARE = "PhotoTimeSlice"
+SOFTWARE_TAG = 0x0131
+
+
+def build_output_exif() -> bytes:
+    """构造写进成品的 EXIF（仅 Software 标记）"""
+    exif = Image.Exif()
+    exif[SOFTWARE_TAG] = GENERATOR_SOFTWARE
+    return exif.tobytes()
+
+
+def is_generated_output(path: Union[str, Path]) -> bool:
+    """判断文件是否为本工具生成的成品（读取 EXIF Software 标记）"""
+    try:
+        with Image.open(path) as img:
+            return img.getexif().get(SOFTWARE_TAG) == GENERATOR_SOFTWARE
+    except Exception:
+        # 读不到 EXIF（损坏、RAW、非图片）一律当作普通素材
+        return False
+
 # 尺寸适配策略
 FIT_SCALE_CENTER = 'scale_center'   # 保持比例缩放 + 居中补边（默认）
 FIT_CROP_CENTER = 'crop_center'     # 保持比例缩放 + 居中裁切
@@ -204,18 +227,20 @@ def fit_image(img: Image.Image, target_size: Tuple[int, int], strategy: str = FI
 
 def iter_images(input_dir: Union[str, Path], sort_by: str = 'name', reverse: bool = False,
                 fit_strategy: str = FIT_SCALE_CENTER,
-                fill_color: Tuple[int, int, int] = (0, 0, 0), lang: str = 'en') -> Iterator[Image.Image]:
+                fill_color: Tuple[int, int, int] = (0, 0, 0), lang: str = 'en',
+                skip_generated: bool = False) -> Iterator[Image.Image]:
     """
     流式加载并适配图片（生成器）。
 
     以第一张图片为基准尺寸，后续图片按 fit_strategy 自动适配。
     逐张打开 / 处理 / 释放，避免一次性将所有图片载入内存。
+    skip_generated=True 时排除本工具生成的成品（输出目录与输入目录相同时使用）。
     """
     translator = get_translator(lang)
     if not os.path.exists(input_dir):
         raise FileNotFoundError(f"{translator.tr('输入目录不存在:')} {input_dir}")
 
-    paths = get_sorted_image_paths(input_dir, sort_by, reverse)
+    paths = get_sorted_image_paths(input_dir, sort_by, reverse, skip_generated=skip_generated)
     if not paths:
         raise FileNotFoundError(f"{translator.tr('在目录中未找到支持的图片文件')} {input_dir}")
 
@@ -251,8 +276,12 @@ def load_images(input_dir: Union[str, Path], sort_by: str = 'name', reverse: boo
 
 
 def get_sorted_image_paths(input_dir: Union[str, Path], sort_by: str = 'name',
-                           reverse: bool = False) -> List[Path]:
-    """返回排序后的图片路径列表（不加载图像，用于时间戳计算）"""
+                           reverse: bool = False, skip_generated: bool = False) -> List[Path]:
+    """返回排序后的图片路径列表（不加载图像，用于时间戳计算）
+
+    skip_generated=True 时跳过本工具生成的成品（见 is_generated_output），
+    仅在输出目录与输入目录相同时启用，避免成品被当作素材重复参与切片。
+    """
     # 单次遍历目录并按下标小写匹配：避免 13 次 glob 及大小写敏感文件系统
     # 下 .JPG / .PNG 等大写后缀被漏掉的问题（相机默认常输出大写后缀）
     image_paths = []
@@ -261,10 +290,13 @@ def get_sorted_image_paths(input_dir: Union[str, Path], sort_by: str = 'name',
             for entry in entries:
                 if os.path.splitext(entry.name)[1].lower() in IMAGE_SUFFIXES:
                     try:
-                        if entry.is_file():
-                            image_paths.append(Path(entry.path))
+                        if not entry.is_file():
+                            continue
                     except OSError:
                         continue
+                    if skip_generated and is_generated_output(entry.path):
+                        continue
+                    image_paths.append(Path(entry.path))
     except OSError:
         return []
 
@@ -309,7 +341,7 @@ def format_timestamp(dt: datetime) -> str:
 
 
 def compute_timestamp(source: str, input_dir: str, sort_by: str = 'name',
-                      reverse: bool = False) -> Optional[str]:
+                      reverse: bool = False, skip_generated: bool = False) -> Optional[str]:
     """
     根据 source 计算文件名时间戳字符串，无可用照片时返回 None。
     source: first_capture / last_capture / first_modified / last_modified / composition
@@ -320,7 +352,7 @@ def compute_timestamp(source: str, input_dir: str, sort_by: str = 'name',
     if not input_dir or not os.path.isdir(input_dir):
         return None
 
-    paths = get_sorted_image_paths(input_dir, sort_by, reverse)
+    paths = get_sorted_image_paths(input_dir, sort_by, reverse, skip_generated=skip_generated)
     if not paths:
         return None
 

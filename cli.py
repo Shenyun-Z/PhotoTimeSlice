@@ -3,7 +3,10 @@ from pathlib import Path
 from typing import Callable, Optional
 from datetime import datetime
 
-from utils import iter_images, get_sorted_image_paths, sanitize_filename, FIT_SCALE_CENTER
+from utils import (
+    iter_images, get_sorted_image_paths, sanitize_filename, FIT_SCALE_CENTER,
+    build_output_exif,
+)
 from slices import (
     create_vertical_slice,
     create_horizontal_slice,
@@ -118,11 +121,19 @@ def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: st
     if not os.access(output_dir, os.W_OK):
         raise Exception(f"{translator.tr('输出目录不可写:')} {output_dir}")
 
+    # 输出目录与输入目录相同时，必须把上次生成的成品排除在外：
+    # 否则成品会被当成素材再次参与切片（第二次出图里混入上一版成品）
+    try:
+        same_dir = os.path.realpath(input_dir) == os.path.realpath(output_dir)
+    except OSError:
+        same_dir = False
+
     # 计算时间戳（若需要）
     timestamp_str = None
     if include_timestamp:
         from utils import compute_timestamp
-        timestamp_str = compute_timestamp(timestamp_source, input_dir, sort_by, reverse)
+        timestamp_str = compute_timestamp(timestamp_source, input_dir, sort_by, reverse,
+                                          skip_generated=same_dir)
         if timestamp_str is None:
             timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -150,7 +161,8 @@ def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: st
 
     # 先取图片路径列表以确定总数（不加载像素），供流式切片使用
     try:
-        image_paths = get_sorted_image_paths(input_dir, sort_by, reverse)
+        image_paths = get_sorted_image_paths(input_dir, sort_by, reverse,
+                                             skip_generated=same_dir)
     except Exception as e:
         raise Exception(f"{translator.tr('加载图片失败:')} {str(e)}")
 
@@ -166,7 +178,8 @@ def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: st
     # 生成切片（流式：逐张加载、适配、处理、释放）
     result = None
     try:
-        image_iter = iter_images(input_dir, sort_by, reverse, fit_strategy, fill_color, lang)
+        image_iter = iter_images(input_dir, sort_by, reverse, fit_strategy, fill_color, lang,
+                                 skip_generated=same_dir)
 
         if slice_type == "vertical":
             result = create_vertical_slice(image_iter, position, linear, progress_callback=progress_callback, num_images=num_images)
@@ -204,14 +217,16 @@ def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: st
 
     # 保存图片：先写同目录临时文件再原子替换，避免中断/崩溃留下半个文件
     tmp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
+    # 成品写入 EXIF Software 标记，供下次识别（输出目录==输入目录时排除自身成品）
+    output_exif = build_output_exif()
     try:
         # 根据扩展名选择保存参数
         if extension in ['jpg', 'jpeg']:
-            result.save(tmp_path, "JPEG", quality=100, subsampling=0)
+            result.save(tmp_path, "JPEG", quality=100, subsampling=0, exif=output_exif)
         elif extension == 'png':
-            result.save(tmp_path, "PNG", optimize=True)
+            result.save(tmp_path, "PNG", optimize=True, exif=output_exif)
         else:  # webp
-            result.save(tmp_path, "WEBP", quality=95)
+            result.save(tmp_path, "WEBP", quality=95, exif=output_exif)
         os.replace(tmp_path, output_path)
     except Exception as e:
         try:
