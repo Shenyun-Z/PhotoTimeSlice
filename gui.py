@@ -20,7 +20,7 @@ if application_path not in sys.path:
     sys.path.append(application_path)
 
 from cli import run_timeslice
-from i18n import Translator  # 导入翻译器
+from i18n import Translator, get_translator  # 导入翻译器
 from utils import (
     FIT_SCALE_CENTER, FIT_CROP_CENTER, FIT_STRETCH, FIT_NONE,
     fit_image, get_sorted_image_paths, open_image_single
@@ -217,7 +217,10 @@ class PreviewWorker(QThread):
                 skip_generated=self.params.get('skip_generated', False))
             paths = paths[:max_images]
             if not paths:
-                raise Exception("no images")
+                # 目录里只有本工具生成的成品时（skip_generated 过滤掉了），
+                # 给一句能看懂的提示，而不是英文的 "no images"
+                translator = get_translator(self.params.get('lang', 'en'))
+                raise Exception(translator.tr("输入目录中没有找到图片"))
 
             # 流式加载缩略图并统一尺寸（支持中断请求，避免语言切换/关窗时阻塞）
             thumbs = []
@@ -231,7 +234,8 @@ class PreviewWorker(QThread):
                 if base_size is None:
                     base_size = img.size
                 else:
-                    img = fit_image(img, base_size, fit_strategy)
+                    img = fit_image(img, base_size, fit_strategy,
+                                    lang=self.params.get('lang', 'en'))
                 thumbs.append(img)
 
             slice_type = self.params['slice_type']
@@ -258,10 +262,12 @@ class PreviewWorker(QThread):
             elif slice_type == "horizontal_s":
                 result = create_horizontal_s_slice(thumbs, position, linear, num_images=num_images)
             else:
-                raise ValueError(f"未知切片类型: {slice_type}")
+                translator = get_translator(self.params.get('lang', 'en'))
+                raise ValueError(f"{translator.tr('未知切片类型:')} {slice_type}")
 
             if result is None:
-                raise Exception("slice returned None")
+                translator = get_translator(self.params.get('lang', 'en'))
+                raise Exception(translator.tr("切片生成函数返回了 None，可能是内存不足或算法错误"))
 
             # 转换为 QPixmap（Pillow 官方 toqpixmap，需 PyQt6）
             pixmap = toqpixmap(result)
@@ -389,7 +395,7 @@ class TimesliceGUI(QMainWindow):
         self.load_theme()
 
         self.setWindowTitle(self.tr("时间切片照片生成器"))
-        self.setGeometry(100, 100, 860, 760)  # 增加高度以容纳实时预览
+        self._restore_geometry()
 
         self.current_output_path = ""
         self.total_images = 0
@@ -757,6 +763,18 @@ class TimesliceGUI(QMainWindow):
         self.load_theme()
         # 重建后恢复设置，避免语言切换导致清空
         self._restore_ui_state(state)
+
+    def _restore_geometry(self):
+        """恢复上次窗口的位置与大小；没有记录或数据损坏时回退默认尺寸"""
+        self.setGeometry(100, 100, 860, 760)  # 默认尺寸（高度已含实时预览）
+        saved = self.settings.value("window_geometry", None)
+        if saved is None:
+            return
+        try:
+            self.restoreGeometry(saved)
+        except (TypeError, RuntimeError):
+            # 旧版本设置数据损坏时忽略，保持默认尺寸
+            pass
 
     def _capture_ui_state(self):
         """重建UI前保存用户已设置的各项值"""
@@ -1708,6 +1726,12 @@ class TimesliceGUI(QMainWindow):
             self._ts_worker.wait()
 
         self._save_ui_settings()
+        # 记住窗口位置与大小，下次启动恢复
+        try:
+            self.settings.setValue("window_geometry", self.saveGeometry())
+            self.settings.sync()
+        except (TypeError, RuntimeError):
+            pass
         event.accept()
 
 

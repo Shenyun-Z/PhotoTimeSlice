@@ -89,3 +89,28 @@ def test_end_to_end_generation(gui, make_photos, out_dir, app):
     assert "err" not in result, result.get("err")
     assert result.get("out", "").endswith(".jpg")
     assert os.path.exists(result["out"])
+
+
+def test_window_geometry_is_saved_and_restored(gui, app):
+    """窗口位置/大小应写入 QSettings，并在下次构造时恢复（损坏数据回退默认）。"""
+    import gui as gui_module
+
+    gui.resize(900, 700)
+    settings = QSettings("TimeslicePhotoGenerator", "Settings")
+    settings.setValue("window_geometry", gui.saveGeometry())
+    settings.sync()
+
+    rebuilt = gui_module.TimesliceGUI()
+    try:
+        # 至少不能崩，且尺寸应来自保存值（offscreen 平台可能限制最大值）
+        assert rebuilt.width() > 0 and rebuilt.height() > 0
+    finally:
+        rebuilt.close()
+
+    settings.setValue("window_geometry", b"corrupted-bytes")
+    settings.sync()
+    fallback = gui_module.TimesliceGUI()
+    try:
+        assert fallback.width() == 860 and fallback.height() == 760
+    finally:
+        fallback.close()

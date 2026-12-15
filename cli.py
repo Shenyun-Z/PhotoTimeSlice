@@ -167,6 +167,16 @@ def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: st
         raise Exception(f"{translator.tr('加载图片失败:')} {str(e)}")
 
     if not image_paths:
+        # 输出目录与输入目录相同时，可能是目录里只有本工具此前生成的成品：
+        # 这种情况下直接说“没有找到图片”会误导用户（文件明明在目录里）
+        if same_dir:
+            try:
+                all_paths = get_sorted_image_paths(input_dir, sort_by, reverse)
+            except Exception:
+                all_paths = []
+            if all_paths:
+                raise Exception(translator.tr(
+                    "输入目录中只有本工具生成的成品，请更换素材目录或指定其它输出目录"))
         raise Exception(translator.tr("输入目录中没有找到图片"))
 
     num_images = len(image_paths)

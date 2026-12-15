@@ -142,3 +142,22 @@ def test_s_curve_survives_zero_size_strip(fn):
     tiny = [Image.new("RGB", (9, 7), COLORS[i % len(COLORS)]) for i in range(40)]
     out = fn(tiny, position="center")
     assert out.size == (9, 7)
+
+
+@pytest.mark.parametrize("size", [(300, 60), (60, 300), (400, 400)])
+@pytest.mark.parametrize("n", [3, 8, 15])
+def test_s_curve_same_position_covers_every_pixel(size, n):
+    """条带包围盒裁剪后仍必须铺满整幅（回归：包围盒外漏出黑底）。"""
+    imgs = [Image.new("RGB", size, COLORS[i % len(COLORS)]) for i in range(n)]
+    for fn in (create_horizontal_s_slice, create_vertical_s_slice):
+        out = fn(imgs, position="center", linear=False)
+        arr = np.asarray(out.convert("RGB"))
+        assert int((arr.sum(axis=2) == 0).sum()) == 0, f"{fn.__name__} 有未覆盖像素"
+
+
+@pytest.mark.parametrize("bad_position", [None, "", "nan", "inf", "middle"])
+@pytest.mark.parametrize("fn", [create_vertical_s_slice, create_horizontal_s_slice])
+def test_s_curve_invalid_position_falls_back(fn, bad_position):
+    """S 型同一位置模式的非法位置也回退居中，与条带类切片一致。"""
+    out = fn(imgs(), position=bad_position, linear=False)
+    assert out.size == (W, H)

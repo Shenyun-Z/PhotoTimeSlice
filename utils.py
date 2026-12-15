@@ -182,7 +182,7 @@ def open_image_single(path: Union[str, Path], lang: str = 'en') -> Image.Image:
 
 
 def fit_image(img: Image.Image, target_size: Tuple[int, int], strategy: str = FIT_SCALE_CENTER,
-              fill_color: Tuple[int, int, int] = (0, 0, 0)) -> Image.Image:
+              fill_color: Tuple[int, int, int] = (0, 0, 0), lang: str = 'en') -> Image.Image:
     """
     将图片适配到目标尺寸。
 
@@ -195,10 +195,11 @@ def fit_image(img: Image.Image, target_size: Tuple[int, int], strategy: str = FI
     if img.size == target_size:
         return img
 
+    translator = get_translator(lang)
     tw, th = target_size
     iw, ih = img.size
     if iw <= 0 or ih <= 0:
-        raise ValueError(f"非法图片尺寸: {img.size}")
+        raise ValueError(f"{translator.tr('非法图片尺寸:')} {img.size}")
 
     if strategy == FIT_STRETCH:
         return img.resize((tw, th), Image.LANCZOS)
@@ -220,9 +221,11 @@ def fit_image(img: Image.Image, target_size: Tuple[int, int], strategy: str = FI
         return canvas
 
     if strategy == FIT_NONE:
-        raise ValueError(f"图片尺寸 {img.size} 与基准 {target_size} 不一致，且未启用自动适配")
+        raise ValueError(
+            f"{translator.tr('图片尺寸与基准不一致，且未启用自动适配:')} "
+            f"{img.size} vs {target_size}")
 
-    raise ValueError(f"未知适配策略: {strategy}")
+    raise ValueError(f"{translator.tr('未知适配策略:')} {strategy}")
 
 
 def iter_images(input_dir: Union[str, Path], sort_by: str = 'name', reverse: bool = False,
@@ -251,7 +254,7 @@ def iter_images(input_dir: Union[str, Path], sort_by: str = 'name', reverse: boo
             base_size = img.size
         else:
             try:
-                img = fit_image(img, base_size, fit_strategy, fill_color)
+                img = fit_image(img, base_size, fit_strategy, fill_color, lang)
             except Exception as e:
                 img.close()
                 raise RuntimeError(f"{translator.tr('适配图片失败:')} {path}: {e}")
