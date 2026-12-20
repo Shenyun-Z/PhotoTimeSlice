@@ -3,7 +3,8 @@ import subprocess
 import sys
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                              QPushButton, QComboBox, QLineEdit, QCheckBox, QFileDialog, QProgressBar,
-                             QGroupBox, QMessageBox, QTextEdit, QMenuBar, QMenu)
+                             QGroupBox, QMessageBox, QTextEdit, QMenuBar, QMenu,
+                             QScrollArea, QFrame)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSettings, QTimer
 from PyQt6.QtGui import QPalette, QColor, QFont, QPainter, QMouseEvent, QPixmap, QAction
 from PIL import Image
@@ -764,9 +765,32 @@ class TimesliceGUI(QMainWindow):
         # 重建后恢复设置，避免语言切换导致清空
         self._restore_ui_state(state)
 
+    def _default_window_rect(self):
+        """首次启动的默认窗口位置与大小。
+
+        表单内容的 sizeHint 约 1130px，1080p 屏幕上一次性完整显示放不下（窗口含
+        标题栏会超出屏幕）。默认高度取「表单完整高度」与「屏幕可用高度 −100px」
+        的较小值，其余内容交给滚动区；同时预留标题栏与底部余量，保证含窗口边框
+        也落在屏幕内。
+        """
+        x, y, width, height = 100, 60, 860, 760
+        try:
+            screen = QApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                footer_h = self.process_btn.parentWidget().sizeHint().height()
+                content_h = self.scroll_area.widget().sizeHint().height() + footer_h + 46
+                height = int(min(content_h, max(560, avail.height() - 100)))
+                y = int(max(0, min(80, avail.height() - height - 40)))
+                x = int(min(100, max(0, avail.width() - width - 20)))
+        except Exception:
+            pass
+        return x, y, width, height
+
     def _restore_geometry(self):
         """恢复上次窗口的位置与大小；没有记录或数据损坏时回退默认尺寸"""
-        self.setGeometry(100, 100, 860, 760)  # 默认尺寸（高度已含实时预览）
+        x, y, width, height = self._default_window_rect()
+        self.setGeometry(x, y, width, height)
         saved = self.settings.value("window_geometry", None)
         if saved is None:
             return
@@ -1120,23 +1144,39 @@ class TimesliceGUI(QMainWindow):
         self.progress_group.setLayout(progress_layout)
         main_layout.addWidget(self.progress_group)
 
-        # 生成 / 取消按钮
-        button_layout = QHBoxLayout()
+        # 表单内容放入滚动区：整张表单的 sizeHint 约 1130px，1080p 及更矮的屏幕上
+        # 放不下（直接当 centralWidget 时 Qt 会把窗口撑到 1093px 高并超出屏幕）。
+        # 滚动区让窗口高度可以小于表单高度，放不下的部分滚动查看。
+        main_widget = QWidget()
+        main_widget.setLayout(main_layout)
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.setWidget(main_widget)
+
+        # 生成 / 取消按钮固定在窗口底部，不随表单滚动（主操作始终可见）
         self.process_btn = QPushButton(self.tr("生成时间切片"))
         self.process_btn.clicked.connect(self.process_images)
         self.process_btn.setMinimumHeight(40)
-        button_layout.addWidget(self.process_btn)
 
         self.cancel_btn = QPushButton(self.tr("取消处理"))
         self.cancel_btn.clicked.connect(self.cancel_processing)
         self.cancel_btn.setMinimumHeight(40)
         self.cancel_btn.setEnabled(False)
-        button_layout.addWidget(self.cancel_btn)
-        main_layout.addLayout(button_layout)
 
-        main_widget = QWidget()
-        main_widget.setLayout(main_layout)
-        self.setCentralWidget(main_widget)
+        button_bar = QWidget()
+        button_layout = QHBoxLayout(button_bar)
+        button_layout.setContentsMargins(9, 4, 9, 9)
+        button_layout.addWidget(self.process_btn)
+        button_layout.addWidget(self.cancel_btn)
+
+        central_widget = QWidget()
+        root_layout = QVBoxLayout(central_widget)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+        root_layout.addWidget(self.scroll_area, 1)
+        root_layout.addWidget(button_bar)
+        self.setCentralWidget(central_widget)
 
         self.status_bar = self.statusBar()
         self.status_bar.showMessage(self.tr("准备就绪"))

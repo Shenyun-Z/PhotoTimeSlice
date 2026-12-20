@@ -111,6 +111,56 @@ def test_window_geometry_is_saved_and_restored(gui, app):
     settings.sync()
     fallback = gui_module.TimesliceGUI()
     try:
-        assert fallback.width() == 860 and fallback.height() == 760
+        # 损坏数据回退默认矩形：宽度 860，高度自适应屏幕（不小于 560、不超出屏幕）
+        screen = app.primaryScreen().availableGeometry()
+        assert fallback.width() == 860
+        assert 560 <= fallback.height() <= screen.height()
     finally:
         fallback.close()
+
+
+def test_form_is_scrollable_and_buttons_stay_visible(gui, app):
+    """短屏（1080p）放不下的表单应可滚动，主操作按钮固定在底部始终可见。"""
+    from PyQt6.QtWidgets import QScrollArea
+
+    assert isinstance(gui.centralWidget().findChild(QScrollArea), QScrollArea)
+    assert gui.scroll_area.widget() is not None
+    assert gui.process_btn.isVisible()
+    # 按钮不在滚动区内：滚动区不包含按钮，滚动到底也不改变按钮位置
+    assert not gui.scroll_area.widget().isAncestorOf(gui.process_btn)
+    assert gui.scroll_area.verticalScrollBar().maximum() > 0  # 表单比视口高
+    btn_y = gui.process_btn.mapTo(gui, gui.process_btn.rect().topLeft()).y()
+    gui.scroll_area.verticalScrollBar().setValue(gui.scroll_area.verticalScrollBar().maximum())
+    app.processEvents()
+    assert gui.process_btn.mapTo(gui, gui.process_btn.rect().topLeft()).y() == btn_y
+    assert gui.process_btn.geometry().bottom() <= gui.height()
+
+
+def test_default_window_fits_on_screen(gui, app):
+    """默认窗口高度要落在屏幕可用区域内（含标题栏/底部余量）。"""
+    screen = app.primaryScreen().availableGeometry()
+    assert gui.width() == 860
+    assert gui.height() <= screen.height() - 40
+
+
+def test_preview_refreshes_after_language_switch(gui, make_photos, out_dir, app):
+    """切换语言重建 UI 后，防抖结束时预览应自动补刷（不需要用户再改参数）。"""
+    folder = make_photos(n=4, size=(160, 120))
+    gui.input_dir_edit.setText(str(folder))
+    gui.output_dir_edit.setText(str(out_dir))
+
+    def wait_preview(timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            app.processEvents()
+            pm = gui.preview_canvas.pixmap()
+            if pm is not None and not pm.isNull():
+                return True
+            time.sleep(0.02)
+        return False
+
+    assert wait_preview(), "选择输入目录后应生成预览"
+    gui.change_language("en")
+    assert wait_preview(), "语言切换后预览应自动补刷"
+    gui.change_language("zh_CN")
+    assert wait_preview(), "切回中文后预览应自动补刷"
