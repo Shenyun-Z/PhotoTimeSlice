@@ -5,7 +5,7 @@ from datetime import datetime
 
 from utils import (
     iter_images, get_sorted_image_paths, sanitize_filename, FIT_SCALE_CENTER,
-    build_output_exif,
+    build_output_exif, compute_timestamp, ensure_input_dir,
 )
 from slices import (
     create_vertical_slice,
@@ -24,6 +24,20 @@ from i18n import Translator, get_translator as _cached_translator
 # 允许的输出格式白名单（扩展名不可来自调用方的任意字符串）
 ALLOWED_EXTENSIONS = {'jpg', 'jpeg', 'png', 'webp'}
 
+# 切片类型 -> 文件名中使用的简称（i18n key，随 lang 翻译）
+SLICE_TYPE_NAME_KEYS = {
+    "vertical": "垂直",
+    "horizontal": "水平",
+    "circular_sector": "圆形扇形",
+    "elliptical_sector": "椭圆形扇形",
+    "elliptical_band": "椭圆形环带",
+    "rectangular_band": "矩形环带",
+    "circular_band": "圆形环带",
+    "vertical_s": "垂直S型",
+    "horizontal_s": "水平S型"
+}
+KNOWN_SLICE_TYPES = frozenset(SLICE_TYPE_NAME_KEYS)
+
 
 def normalize_extension(extension: str, lang: str = 'en') -> str:
     """校验并规范化输出扩展名。
@@ -38,6 +52,19 @@ def normalize_extension(extension: str, lang: str = 'en') -> str:
     return ext
 
 
+def validate_slice_type(slice_type: str, lang: str = 'en') -> str:
+    """校验切片类型必须是已知类型。
+
+    `slice_type` 既决定调度哪个切片函数，也会出现在输出文件名里（多语言翻译后的
+    简称）。不校验的话，``slice_type="../../evil"`` 这类取值查不到简称时会原样
+    拼进文件名，造成路径穿越或写入非法文件名。
+    """
+    if slice_type not in KNOWN_SLICE_TYPES:
+        translator = get_translator(lang)
+        raise ValueError(f"{translator.tr('未知切片类型:')} {slice_type}")
+    return slice_type
+
+
 class OperationCancelled(Exception):
     """任务被用户主动取消时抛出。由进度回调链抛出，run_timeslice 识别并透传。"""
 
@@ -50,38 +77,30 @@ def get_translator(lang: str) -> Translator:
 def generate_output_filename(base_name: str, include_timestamp: bool, include_slice_type: bool,
                              slice_type: str, extension: str, timestamp_str: Optional[str] = None,
                              lang: str = 'en') -> str:
-    """生成输出文件名（切片类型名称随语言切换）"""
+    """生成输出文件名（切片类型名称随语言切换）。
+
+    输出的文件名始终是一个安全的纯文件名（不含路径分隔符、不会逃出输出目录）：
+    基础名、时间戳、切片类型简称都经过清洗，扩展名必须通过白名单校验，
+    slice_type 必须是已知切片类型。
+    """
     translator = get_translator(lang)
+    validate_slice_type(slice_type, lang)
+    extension = normalize_extension(extension, lang)
     parts = [sanitize_filename(base_name)]
 
     if include_timestamp:
+        # timestamp_str 允许外部传入（API 调用方），同样过滤非法字符
         timestamp = timestamp_str if timestamp_str else datetime.now().strftime("%Y%m%d_%H%M%S")
-        parts.append(timestamp)
+        parts.append(sanitize_filename(timestamp))
 
     if include_slice_type:
         # 切片类型简称（经翻译器转换，支持中英文）
-        type_map = {
-            "vertical": "垂直",
-            "horizontal": "水平",
-            "circular_sector": "圆形扇形",
-            "elliptical_sector": "椭圆形扇形",
-            "elliptical_band": "椭圆形环带",
-            "rectangular_band": "矩形环带",
-            "circular_band": "圆形环带",
-            "vertical_s": "垂直S型",
-            "horizontal_s": "水平S型"
-        }
-        type_name = translator.tr(type_map.get(slice_type, slice_type))
-        parts.append(type_name)
+        parts.append(sanitize_filename(translator.tr(SLICE_TYPE_NAME_KEYS[slice_type])))
 
     # 用"-"连接所有部分
     filename = "-".join(filter(None, parts))
 
-    # 添加扩展名
-    if not extension.startswith('.'):
-        extension = '.' + extension
-
-    return f"{filename}{extension}"
+    return f"{filename}.{extension}"
 
 
 def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: str = "center",
@@ -106,10 +125,11 @@ def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: st
     translator = get_translator(lang)
     # 扩展名白名单校验（防路径穿越 + 稳定格式分支）
     extension = normalize_extension(extension, lang)
+    # 切片类型校验：未知类型要在触碰文件系统之前就拒绝，避免先建出空输出目录
+    validate_slice_type(slice_type, lang)
 
-    # 确保输入目录存在
-    if not os.path.exists(input_dir):
-        raise Exception(f"{translator.tr('输入目录不存在:')} {input_dir}")
+    # 输入目录必须存在且确实是目录
+    ensure_input_dir(input_dir, lang)
 
     # 创建输出目录
     try:
@@ -131,7 +151,6 @@ def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: st
     # 计算时间戳（若需要）
     timestamp_str = None
     if include_timestamp:
-        from utils import compute_timestamp
         timestamp_str = compute_timestamp(timestamp_source, input_dir, sort_by, reverse,
                                           skip_generated=same_dir)
         if timestamp_str is None:

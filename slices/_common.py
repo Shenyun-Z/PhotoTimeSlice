@@ -9,6 +9,23 @@ ImageSource = Union[Iterable[Image.Image], List[Image.Image]]
 # 进度回调：处理完第 current 张时调用
 ProgressCallback = Optional[Callable[[int], None]]
 
+# 同心环带最内圈尺寸 = 最外圈尺寸 // RING_MIN_DIVISOR（至少 1 像素）
+RING_MIN_DIVISOR = 20
+
+
+def ring_extent(i: int, num_images: int, min_extent: float, max_extent: float) -> float:
+    """同心环带第 i 圈的半径 / 半尺寸（由内向外）。
+
+    按 sqrt 分布展开：(i + 1) / num_images 保证最外圈恰好达到 max_extent，
+    避免外圈出现黑边。圆形环带、椭圆环带、矩形环带共用这一分布，改动只此一处。
+    """
+    return min_extent + (max_extent - min_extent) * math.sqrt((i + 1) / num_images)
+
+
+def inner_ring_extent(max_extent: int) -> float:
+    """同心环带最内圈的半径 / 半尺寸（至少 1 像素，避免最内圈退化为 0 而不可见）"""
+    return max(1, max_extent // RING_MIN_DIVISOR)
+
 
 def parse_position_fraction(position, default: float = 0.5) -> float:
     """把位置参数解析为 0.0~1.0 的比例，无法解析时回退 default。

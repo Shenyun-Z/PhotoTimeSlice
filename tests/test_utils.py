@@ -150,3 +150,52 @@ def test_output_marker_and_skip_generated(make_photos, tmp_path):
     out_paths = utils.get_sorted_image_paths(tmp_path / "out_marked")
     assert utils.get_sorted_image_paths(tmp_path / "out_marked", skip_generated=True) == []
     assert len(out_paths) == 1
+
+
+@pytest.mark.parametrize("size", [(5000, 1), (1, 5000), (10000, 3), (3, 10000)])
+def test_fit_image_extreme_aspect_ratio_scale_center(size):
+    """极端长宽比缩进小画布时短边取整为 0，resize 曾报 'height and width must be > 0'。"""
+    src = Image.new("RGB", size, (255, 0, 0))
+    out = utils.fit_image(src, (100, 100), utils.FIT_SCALE_CENTER, (0, 255, 0))
+    assert out.size == (100, 100)
+    # 内容应有一条至少 1 像素的细线，其余补边色；不能整幅都是补边（等于没画）
+    content_pixels = sum(1 for px in out.getdata() if px == (255, 0, 0))
+    assert content_pixels >= 1
+    assert out.getpixel((0, 0)) == (0, 255, 0)
+
+
+@pytest.mark.parametrize("target", [(100, 100), (101, 99), (240, 180)])
+@pytest.mark.parametrize("size", [(4, 3), (3, 4), (13, 11), (999, 1), (1, 999), (5000, 1)])
+def test_fit_image_crop_center_fills_target_without_padding(target, size):
+    """crop_center 输出必须恰好是目标尺寸，且整幅都是内容（取整不得把裁切框推出图外补黑）。"""
+    src = Image.new("RGB", size, (255, 0, 0))
+    out = utils.fit_image(src, target, utils.FIT_CROP_CENTER)
+    assert out.size == target
+    for corner in ((0, 0), (target[0] - 1, 0), (0, target[1] - 1),
+                   (target[0] - 1, target[1] - 1)):
+        assert out.getpixel(corner) == (255, 0, 0), f"corner {corner} 被补边"
+
+
+def test_ensure_input_dir_reports_missing_and_not_a_directory(tmp_path):
+    """输入路径不存在 / 不是目录时要给出各自的明确报错，而不是笼统的“没有找到图片”。"""
+    with pytest.raises(FileNotFoundError) as exc:
+        utils.ensure_input_dir(tmp_path / "nope", lang="en")
+    assert "does not exist" in str(exc.value)
+
+    a_file = tmp_path / "photo.jpg"
+    a_file.write_bytes(b"x")
+    with pytest.raises(NotADirectoryError) as exc:
+        utils.ensure_input_dir(a_file, lang="en")
+    assert "not a directory" in str(exc.value)
+    assert "photo.jpg" in str(exc.value)
+
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    utils.ensure_input_dir(ok_dir)  # 不抛异常
+
+
+def test_iter_images_on_file_raises_not_a_directory(tmp_path):
+    a_file = tmp_path / "single.jpg"
+    Image.new("RGB", (8, 8)).save(a_file)
+    with pytest.raises(NotADirectoryError):
+        next(utils.iter_images(a_file, lang="en"))

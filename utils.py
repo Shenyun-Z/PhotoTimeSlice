@@ -1,14 +1,10 @@
 import re
-import sys
 import os
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple, Union
 from PIL import Image, ImageOps
 from datetime import datetime
 from i18n import get_translator
-
-# 判断是否为打包环境
-is_frozen = getattr(sys, 'frozen', False)
 
 # 文件名非法字符（Windows：\ / : * ? " < > | 及控制字符）
 ILLEGAL_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
@@ -60,14 +56,18 @@ def sanitize_filename(name: str) -> str:
     return name or "timeslice"
 
 
-def get_base_path() -> str:
-    """获取正确的基础路径（兼容开发环境和打包环境）"""
-    if is_frozen:
-        # 如果是打包的exe，使用临时解压目录
-        return os.path.dirname(sys.executable)
-    else:
-        # 如果是开发环境，使用当前文件目录
-        return os.path.dirname(os.path.abspath(__file__))
+def ensure_input_dir(input_dir: Union[str, Path], lang: str = 'en') -> None:
+    """校验输入目录存在且确实是目录，否则抛出带翻译的明确异常。
+
+    “路径存在但其实是文件”时，扫描目录会得到空列表，最终报成
+    “输入目录中没有找到图片”，与实际情况不符（文件明明在），因此单独拦截。
+    """
+    translator = get_translator(lang)
+    if not os.path.exists(input_dir):
+        raise FileNotFoundError(f"{translator.tr('输入目录不存在:')} {input_dir}")
+    if not os.path.isdir(input_dir):
+        message = translator.tr("输入路径不是目录:")
+        raise NotADirectoryError(f"{message} {input_dir}")
 
 
 def natural_sort_key(s: str, _nsre=re.compile('([0-9]+)')) -> List[Union[int, str]]:
@@ -94,9 +94,6 @@ IMAGE_SUFFIXES = {
     '.jpg', '.jpeg', '.png', '.tif', '.tiff',
     '.nef', '.dng', '.cr2', '.cr3', '.arw', '.raf', '.orf', '.rw2'
 }
-
-# 支持的图片格式（glob 通配，保留兼容旧调用方）
-IMAGE_EXTENSIONS = ["*" + suffix for suffix in IMAGE_SUFFIXES]
 
 # RAW 格式后缀（需 rawpy 支持）
 RAW_SUFFIXES = {'.nef', '.dng', '.cr2', '.cr3', '.arw', '.raf', '.orf', '.rw2'}
@@ -206,7 +203,10 @@ def fit_image(img: Image.Image, target_size: Tuple[int, int], strategy: str = FI
 
     if strategy == FIT_CROP_CENTER:
         scale = max(tw / iw, th / ih)
-        nw, nh = int(round(iw * scale)), int(round(ih * scale))
+        # 放大后两个方向都不得小于目标尺寸（保证居中的裁切框完全落在图内，
+        # 不会因浮点取整差 1 像素而把越界部分补成黑边）
+        nw = max(tw, int(round(iw * scale)))
+        nh = max(th, int(round(ih * scale)))
         scaled = img.resize((nw, nh), Image.LANCZOS)
         left = max(0, (nw - tw) // 2)
         top = max(0, (nh - th) // 2)
@@ -214,7 +214,11 @@ def fit_image(img: Image.Image, target_size: Tuple[int, int], strategy: str = FI
 
     if strategy == FIT_SCALE_CENTER:
         scale = min(tw / iw, th / ih)
-        nw, nh = int(round(iw * scale)), int(round(ih * scale))
+        # 极端长宽比（如 5000×1 缩进 100×100）时短边缩放后取整为 0，
+        # resize 会直接报 "height and width must be > 0"；短边保底 1 像素，
+        # 长边不得超过目标尺寸
+        nw = max(1, min(tw, int(round(iw * scale))))
+        nh = max(1, min(th, int(round(ih * scale))))
         scaled = img.resize((nw, nh), Image.LANCZOS)
         canvas = Image.new('RGB', target_size, fill_color)
         canvas.paste(scaled, ((tw - nw) // 2, (th - nh) // 2))
@@ -240,15 +244,14 @@ def iter_images(input_dir: Union[str, Path], sort_by: str = 'name', reverse: boo
     skip_generated=True 时排除本工具生成的成品（输出目录与输入目录相同时使用）。
     """
     translator = get_translator(lang)
-    if not os.path.exists(input_dir):
-        raise FileNotFoundError(f"{translator.tr('输入目录不存在:')} {input_dir}")
+    ensure_input_dir(input_dir, lang)
 
     paths = get_sorted_image_paths(input_dir, sort_by, reverse, skip_generated=skip_generated)
     if not paths:
         raise FileNotFoundError(f"{translator.tr('在目录中未找到支持的图片文件')} {input_dir}")
 
     base_size = None
-    for i, path in enumerate(paths):
+    for path in paths:
         img = open_image_single(path, lang)
         if base_size is None:
             base_size = img.size
@@ -265,8 +268,7 @@ def load_images(input_dir: Union[str, Path], sort_by: str = 'name', reverse: boo
                 lang: str = 'en') -> List[Image.Image]:
     """加载目录中的全部图片到列表（一次性载入，兼容性接口；大目录请使用 iter_images）"""
     translator = get_translator(lang)
-    if not os.path.exists(input_dir):
-        raise FileNotFoundError(f"{translator.tr('输入目录不存在:')} {input_dir}")
+    ensure_input_dir(input_dir, lang)
 
     paths = get_sorted_image_paths(input_dir, sort_by, reverse)
     if not paths:

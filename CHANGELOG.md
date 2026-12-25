@@ -2,6 +2,45 @@
 
 > 版本号自 v5.0 起统一以 5 开头，此后按次版本递增（v5.1、v5.2、v5.3、v5.4、v5.5、v5.6 …）。
 
+## v5.7 — 2026-12-25
+
+### 修复
+- **极端长宽比素材在「缩放居中补边」下崩溃**：5000×1 这类细长图缩进 100×100 时短边取整为 0，
+  `Image.resize` 报 `height and width must be > 0`，整次出图以「适配图片失败」中止。
+  现在缩放后的宽高都保底 1 像素（长边不超过目标）；`crop_center` 同时保证放大后不小于目标尺寸，
+  裁切框不会因浮点取整越界而补黑边。
+- **输出文件名可被注入路径**（CWE-22）：`generate_output_filename()` 对未知 `slice_type`
+  会原样拼进文件名（`slice_type="../../evil"` → `base-../../evil.jpg`），外部传入的
+  `timestamp_str`、`extension` 也未清洗/校验。现在 `slice_type` 走已知类型白名单、扩展名走
+  白名单归一化、时间戳与类型简称统一经过 `sanitize_filename()`，输出的始终是纯文件名。
+- **未知切片类型先建输出目录再报错**：`run_timeslice()` 在触碰文件系统之前校验切片类型，
+  非法类型直接抛 `ValueError`，不再留下空输出目录。
+- **输入路径是文件时误报「输入目录中没有找到图片」**：`run_timeslice()` / `iter_images()` /
+  `load_images()` / GUI 工作线程统一改用 `utils.ensure_input_dir()`，目录不存在与「不是目录」
+  分别给出明确的中英文提示。
+- **预览线程里创建 QPixmap**：Qt 只允许在 GUI 线程创建 `QPixmap`，`PreviewWorker` 之前在子线程
+  调 `toqpixmap()`（在 xcb / offscreen 上碰巧能跑，其它平台可能告警或崩溃）。现在子线程只回传
+  Pillow 图像，主线程 `_on_preview_ready()` 再转 `QPixmap`。
+- GUI 文件名预览的扩展名映射不再写三段等价分支，统一复用 `EXTENSION_MAP`。
+
+### 新增
+- 圆形类切片（`circular_sector` / `circular_band`）遇到长宽比 ≥ 1.5 的素材时，预览状态栏提示
+  「以图片短边为直径，长图两侧会留黑；想铺满整张画布请改用椭圆形类切片」（中英双语）。
+- 实时预览参数集中到 `gui.py` 顶部常量：`PREVIEW_MAX_IMAGES`（8）、`PREVIEW_MAX_SIDE`（320），
+  状态栏文案按常量格式化，不再写死数字；圆形留黑提示阈值 `CIRCULAR_ASPECT_HINT_RATIO` 同处定义。
+
+### 工程
+- 圆 / 椭圆 / 矩形三种环带的环半径分布（sqrt 展开、最内圈下限）原先各自复制一份，现统一为
+  `slices._common.ring_extent()` / `inner_ring_extent()`；60 组尺寸×张数对比与原实现逐像素一致。
+- 清理死代码：`utils.get_base_path()`（与 `i18n.get_base_path()` 语义冲突且无人调用）、
+  `utils.is_frozen`、`utils.IMAGE_EXTENSIONS`。
+- 测试 143 → **185 项**（GUI 9 → 12 项）：极端长宽比适配（scale / crop）、环带半径分布与极端素材、
+  文件名注入 / 白名单 / 输出目录约束、未知类型不建目录、文件误报、预览线程回传 Pillow 图像、
+  圆形留黑提示显示与消失、GUI 输入为文件报「不是目录」等回归用例。
+- 真机冒烟（云电脑 Xvnc :99，xcb 平台）扩到 **32 项**全通过：新增预览常量文案、圆形留黑提示、
+  取消后无半成品残留、单张文件误报等；取消用例素材加大到 30 张 2400×1800，消除与取消的竞态。
+- README：修正 GUI 测试数量（此前写 8 项，实际 9 项 → 现 12 项），补充预览参数常量与圆形留黑提示说明。
+
 ## v5.6 — 2026-12-20
 
 ### 修复

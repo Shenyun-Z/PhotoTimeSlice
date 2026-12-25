@@ -24,8 +24,16 @@ from cli import run_timeslice
 from i18n import Translator, get_translator  # 导入翻译器
 from utils import (
     FIT_SCALE_CENTER, FIT_CROP_CENTER, FIT_STRETCH, FIT_NONE,
-    fit_image, get_sorted_image_paths, open_image_single
+    ensure_input_dir, fit_image, get_sorted_image_paths, open_image_single
 )
+
+
+# ===================== 实时预览参数 =====================
+PREVIEW_MAX_IMAGES = 8      # 预览最多取前若干张缩略图
+PREVIEW_MAX_SIDE = 320      # 预览缩略图最长边（像素）
+# 圆形类切片以图片短边为直径：长宽比达到该值时在预览状态里提示两侧留黑
+CIRCULAR_ASPECT_HINT_RATIO = 1.5
+CIRCULAR_SLICE_TYPES = frozenset({"circular_sector", "circular_band"})
 
 
 # ===================== 本地化映射常量（i18n key -> 内部值） =====================
@@ -131,10 +139,14 @@ class TimesliceWorker(QThread):
 
     def run(self):
         try:
-            from utils import get_sorted_image_paths
+            input_dir = self.params['input_dir']
+            lang = self.params.get('lang', 'en')
+            # 输入目录不存在 / 不是目录：给出明确提示（否则会误报成“没有找到图片”）
+            ensure_input_dir(input_dir, lang)
+
             # 仅列举路径统计总数，不加载像素；加载交由 run_timeslice 单次完成（#1）
             image_paths = get_sorted_image_paths(
-                self.params['input_dir'],
+                input_dir,
                 self.params['sort_by'],
                 self.params['reverse'])
             total_images = len(image_paths)
@@ -184,8 +196,12 @@ class TimesliceWorker(QThread):
 
 
 class PreviewWorker(QThread):
-    """实时预览线程：加载少量缩略图并按当前参数快速合成预览图"""
-    preview_ready = pyqtSignal(object, int)  # (QPixmap, request_seq)
+    """实时预览线程：加载少量缩略图并按当前参数快速合成预览图
+
+    注意：线程里只生成 Pillow 图像，QPixmap 只能在 GUI 线程创建（Qt 约束），
+    转换放到主线程的 _on_preview_ready 里做。
+    """
+    preview_ready = pyqtSignal(object, int)  # (PIL.Image, request_seq)
     preview_failed = pyqtSignal(str, int)
 
     def __init__(self, params, request_seq, parent=None):
@@ -210,8 +226,8 @@ class PreviewWorker(QThread):
             sort_by = self.params['sort_by']
             reverse = self.params['reverse']
             fit_strategy = self.params.get('fit_strategy', FIT_SCALE_CENTER)
-            max_images = self.params.get('max_images', 8)
-            preview_max_side = self.params.get('preview_max_side', 320)
+            max_images = self.params.get('max_images', PREVIEW_MAX_IMAGES)
+            preview_max_side = self.params.get('preview_max_side', PREVIEW_MAX_SIDE)
 
             paths = get_sorted_image_paths(
                 input_dir, sort_by, reverse,
@@ -270,9 +286,8 @@ class PreviewWorker(QThread):
                 translator = get_translator(self.params.get('lang', 'en'))
                 raise Exception(translator.tr("切片生成函数返回了 None，可能是内存不足或算法错误"))
 
-            # 转换为 QPixmap（Pillow 官方 toqpixmap，需 PyQt6）
-            pixmap = toqpixmap(result)
-            self.preview_ready.emit(pixmap, self.request_seq)
+            # 只回传 Pillow 图像，QPixmap 由 GUI 线程转换（工作线程创建 QPixmap 不受支持）
+            self.preview_ready.emit(result, self.request_seq)
         except Exception as e:
             self.preview_failed.emit(str(e), self.request_seq)
 
@@ -1213,7 +1228,6 @@ class TimesliceGUI(QMainWindow):
 
         # 获取当前设置
         basename = sanitize_filename(self.basename_edit.text() or "timeslice")
-        extension = self.extension_combo.currentText().lower()
         include_timestamp = self.timestamp_check.isChecked()
         include_slice_type = self.slice_type_check.isChecked()
 
@@ -1243,13 +1257,8 @@ class TimesliceGUI(QMainWindow):
         # 组合文件名
         filename = "-".join(parts)
 
-        # 添加扩展名
-        if extension == "jpg":
-            extension = "jpg"
-        elif extension == "webp":
-            extension = "webp"
-        else:
-            extension = "png"
+        # 添加扩展名（与 EXTENSION_MAP 保持一致，未知值回退 jpg）
+        extension = EXTENSION_MAP.get(self.extension_combo.currentText(), "jpg")
 
         preview_text = f"{filename}.{extension}"
         self.filename_preview.setText(preview_text)
@@ -1535,7 +1544,7 @@ class TimesliceGUI(QMainWindow):
         return {
             'input_dir': self.input_dir_edit.text(),
             'skip_generated': self._same_input_output_dir(),
-            'slice_type': self._l_slice_type.get(self.type_combo.currentText(), "vertical"),
+            'slice_type': self._current_slice_type(),
             'position': self._l_position.get(self.position_combo.currentText(), "center"),
             'linear': self.linear_switch.isChecked(),
             'sort_by': self._l_sort.get(self.sort_combo.currentText(), "name"),
@@ -1543,6 +1552,17 @@ class TimesliceGUI(QMainWindow):
             'fit_strategy': self._l_fit.get(self.fit_combo.currentText(), FIT_SCALE_CENTER),
             'lang': self.current_lang,
         }
+
+    def _current_slice_type(self):
+        """当前界面选择的切片类型内部值"""
+        return self._l_slice_type.get(self.type_combo.currentText(), "vertical")
+
+    def _should_show_circular_hint(self, width, height):
+        """圆形类切片遇到明显非正方形素材时，提示两侧会留黑"""
+        if self._current_slice_type() not in CIRCULAR_SLICE_TYPES:
+            return False
+        short_side = min(width, height)
+        return short_side > 0 and max(width, height) / short_side >= CIRCULAR_ASPECT_HINT_RATIO
 
     def _schedule_preview(self):
         """参数变化时调度预览刷新（防抖）"""
@@ -1569,8 +1589,8 @@ class TimesliceGUI(QMainWindow):
         # 用请求序号淘汰过期的预览结果
         self._preview_request_seq += 1
         params = self._get_current_preview_params()
-        params['max_images'] = 8
-        params['preview_max_side'] = 320
+        params['max_images'] = PREVIEW_MAX_IMAGES
+        params['preview_max_side'] = PREVIEW_MAX_SIDE
 
         self.preview_status_label.setText(self.tr("正在生成预览..."))
         self.preview_worker = PreviewWorker(params, self._preview_request_seq, self)
@@ -1578,19 +1598,29 @@ class TimesliceGUI(QMainWindow):
         self.preview_worker.preview_failed.connect(self._on_preview_failed)
         self.preview_worker.start()
 
-    def _on_preview_ready(self, pixmap, seq):
-        """预览生成完成（仅接受当前 worker + 最新一次请求的结果）"""
+    def _on_preview_ready(self, image, seq):
+        """预览生成完成（仅接受当前 worker + 最新一次请求的结果）
+
+        image 是 PreviewWorker 在子线程合成的 Pillow 图像；QPixmap 只能在 GUI
+        线程创建，因此在这里用 Pillow 的 toqpixmap 转换后再显示。
+        """
         # sender 防御：旧线程（重建 UI 前的实例）的信号即使漏到此处也直接忽略
         if self.sender() is not self.preview_worker:
             return
         if seq != self._preview_request_seq:
             return
-        self.preview_status_label.setText(self.tr("实时预览（使用前 8 张图片）"))
-        if pixmap and not pixmap.isNull():
-            scaled = pixmap.scaled(
-                self.preview_canvas.width(), self.preview_canvas.height(),
-                Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            self.preview_canvas.setPixmap(scaled)
+        status = self.tr("实时预览（使用前 {n} 张图片）").format(n=PREVIEW_MAX_IMAGES)
+        if image is not None:
+            pixmap = toqpixmap(image)
+            if not pixmap.isNull():
+                if self._should_show_circular_hint(pixmap.width(), pixmap.height()):
+                    hint = self.tr("圆形类切片以图片短边为直径，长图两侧会留黑；想铺满整张画布请改用椭圆形类切片")
+                    status = f"{status} · {hint}"
+                scaled = pixmap.scaled(
+                    self.preview_canvas.width(), self.preview_canvas.height(),
+                    Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                self.preview_canvas.setPixmap(scaled)
+        self.preview_status_label.setText(status)
         self._flush_preview_pending()
 
     def _on_preview_failed(self, error_msg, seq):
@@ -1629,7 +1659,7 @@ class TimesliceGUI(QMainWindow):
             return
 
         # 映射切片类型 / 位置 / 排序 / 时间戳来源 / 扩展名 / 尺寸适配（使用本地化映射缓存）
-        slice_type = self._l_slice_type.get(self.type_combo.currentText(), "vertical")
+        slice_type = self._current_slice_type()
         position = self._l_position.get(self.position_combo.currentText(), "center")
         sort_by = self._l_sort.get(self.sort_combo.currentText(), "name")
         timestamp_source = self._l_timestamp_source.get(self.timestamp_source_combo.currentText(), "composition")

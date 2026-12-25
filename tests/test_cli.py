@@ -115,3 +115,62 @@ def test_output_carries_software_marker(make_photos, out_dir):
     path = cli.run_timeslice(str(folder), str(out_dir), "vertical", extension="png")
     with Image.open(path) as img:
         assert img.getexif().get(SOFTWARE_TAG) == GENERATOR_SOFTWARE
+
+
+@pytest.mark.parametrize("evil", ["../../evil", "../x/y", "vertical/../../x", "diagonal"])
+def test_generate_output_filename_rejects_unknown_slice_type(evil):
+    """slice_type 未校验时不可识别的值会原样进文件名，可造成路径穿越（CWE-22）。"""
+    with pytest.raises(ValueError) as exc:
+        cli.generate_output_filename("x", True, True, evil, "jpg", timestamp_str="20260101_000000")
+    assert "Unknown slice type" in str(exc.value)
+    with pytest.raises(ValueError):
+        cli.generate_output_filename("x", False, False, evil, "jpg")
+
+
+def test_generate_output_filename_sanitizes_timestamp_and_extension():
+    name = cli.generate_output_filename("x", True, False, "vertical", "jpg",
+                                        timestamp_str="../2026/evil")
+    assert "/" not in name and "\\" not in name
+    assert os.path.basename(name) == name
+    assert name.endswith(".jpg")
+
+    with pytest.raises(ValueError):
+        cli.generate_output_filename("x", False, False, "vertical", "png/../../x")
+
+
+def test_unknown_slice_type_is_rejected_before_creating_output_dir(make_photos, tmp_path):
+    """未知切片类型应在触碰文件系统前就拒绝，不能留下空输出目录。"""
+    folder = make_photos(n=2)
+    out = tmp_path / "never_created"
+    with pytest.raises(ValueError) as exc:
+        cli.run_timeslice(str(folder), str(out), "../../evil", include_slice_type=True)
+    assert "Unknown slice type" in str(exc.value)
+    assert not out.exists()
+
+
+def test_input_path_pointing_to_file_says_not_a_directory(make_photos, out_dir):
+    folder = make_photos(n=1)
+    a_file = sorted(folder.iterdir())[0]
+    with pytest.raises(NotADirectoryError) as exc:
+        cli.run_timeslice(str(a_file), str(out_dir), "vertical", lang="en")
+    assert "not a directory" in str(exc.value)
+
+
+def test_hostile_basename_and_type_never_escape_output_dir(make_photos, out_dir):
+    folder = make_photos(n=2)
+    path = cli.run_timeslice(str(folder), str(out_dir), "vertical",
+                             output_basename="../../escape", include_timestamp=True,
+                             include_slice_type=True, extension="png")
+    assert os.path.dirname(os.path.abspath(path)) == os.path.abspath(out_dir)
+    assert os.path.exists(path)
+
+
+def test_extreme_aspect_ratio_photo_fits_end_to_end(tmp_path, out_dir):
+    """第二张是 4000×1 的细长图：scale_center 适配曾崩溃，导致整次出图失败。"""
+    folder = tmp_path / "mixed_aspect"
+    folder.mkdir()
+    Image.new("RGB", (120, 80), (200, 0, 0)).save(folder / "01.jpg")
+    Image.new("RGB", (4000, 1), (0, 200, 0)).save(folder / "02.jpg")
+    path = cli.run_timeslice(str(folder), str(out_dir), "horizontal", extension="png")
+    with Image.open(path) as img:
+        assert img.size == (120, 80)

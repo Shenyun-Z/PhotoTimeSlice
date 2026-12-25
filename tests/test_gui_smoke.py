@@ -164,3 +164,77 @@ def test_preview_refreshes_after_language_switch(gui, make_photos, out_dir, app)
     assert wait_preview(), "语言切换后预览应自动补刷"
     gui.change_language("zh_CN")
     assert wait_preview(), "切回中文后预览应自动补刷"
+
+
+def _wait_status(gui, app, predicate, timeout=6.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        app.processEvents()
+        if predicate(gui.preview_status_label.text()):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_preview_worker_emits_pillow_image(gui, app, make_photos, out_dir):
+    """QPixmap 只能在 GUI 线程创建：预览线程应回传 Pillow 图像，由主线程转换显示。"""
+    import gui as gui_module
+
+    folder = make_photos(n=3, size=(160, 120))
+    gui.input_dir_edit.setText(str(folder))
+    gui.output_dir_edit.setText(str(out_dir))
+    params = gui._get_current_preview_params()
+    params["max_images"] = gui_module.PREVIEW_MAX_IMAGES
+    params["preview_max_side"] = gui_module.PREVIEW_MAX_SIDE
+
+    got = {}
+    worker = gui_module.PreviewWorker(params, 42)
+    worker.preview_ready.connect(lambda payload, seq: got.update(payload=payload, seq=seq))
+    worker.preview_failed.connect(lambda msg, seq: got.update(error=msg, seq=seq))
+    worker.run()  # 同步执行：只验证产物类型，不涉及线程调度
+
+    assert "error" not in got, got.get("error")
+    assert got["seq"] == 42
+    from PIL import Image
+    assert isinstance(got["payload"], Image.Image)
+    assert not hasattr(got["payload"], "isNull")  # 不是 QPixmap
+
+
+def test_circular_hint_shown_for_wide_photos_only(gui, app, make_photos, out_dir):
+    """圆形类切片遇到明显非正方形素材时，在预览状态提示两侧会留黑；其它类型不提示。"""
+    import gui as gui_module
+
+    folder = make_photos(n=4, size=(300, 100))
+    gui.input_dir_edit.setText(str(folder))
+    gui.output_dir_edit.setText(str(out_dir))
+    hint = gui.tr("圆形类切片以图片短边为直径，长图两侧会留黑；想铺满整张画布请改用椭圆形类切片")
+
+    gui.type_combo.setCurrentIndex(2)  # circular_sector
+    assert _wait_status(gui, app, lambda t: hint in t), gui.preview_status_label.text()
+    assert str(gui_module.PREVIEW_MAX_IMAGES) in gui.preview_status_label.text()
+
+    gui.type_combo.setCurrentIndex(0)  # vertical
+    base = gui.tr("实时预览（使用前 {n} 张图片）").format(n=gui_module.PREVIEW_MAX_IMAGES)
+    assert _wait_status(gui, app, lambda t: t == base and hint not in t), gui.preview_status_label.text()
+
+
+def test_input_path_not_a_directory_shows_clear_error(gui, make_photos, out_dir, app):
+    folder = make_photos(n=1)
+    a_file = sorted(folder.iterdir())[0]
+    gui.input_dir_edit.setText(str(a_file))
+    gui.output_dir_edit.setText(str(out_dir))
+
+    result = {}
+    gui.process_images()
+    gui.worker.error_signal.connect(lambda e: result.setdefault("err", e))
+    gui.worker.finished_signal.connect(lambda p: result.setdefault("out", p))
+    deadline = time.time() + 10
+    while time.time() < deadline and not result:
+        app.processEvents()
+        time.sleep(0.01)
+
+    assert "err" in result, result
+    err = result["err"]
+    assert ("不是目录" in err) or ("not a directory" in err), err
+    assert "没有找到图片" not in err and "No images found" not in err
+    assert gui.error_log.toPlainText().strip() != ""

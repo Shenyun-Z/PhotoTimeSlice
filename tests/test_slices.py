@@ -161,3 +161,25 @@ def test_s_curve_invalid_position_falls_back(fn, bad_position):
     """S 型同一位置模式的非法位置也回退居中，与条带类切片一致。"""
     out = fn(imgs(), position=bad_position, linear=False)
     assert out.size == (W, H)
+
+
+def test_ring_extent_helpers():
+    """环带半径分布：单调递增、第 1 圈可见（≥1 像素）、最外圈恰好等于最大半径。"""
+    assert _common.ring_extent(0, 6, 5, 100) == pytest.approx(5 + 95 * (1 / 6) ** 0.5)
+    assert _common.ring_extent(5, 6, 5, 100) == pytest.approx(100)
+    values = [_common.ring_extent(i, 8, 2, 90) for i in range(8)]
+    assert values == sorted(values) and len(set(values)) == 8
+    assert _common.inner_ring_extent(0) == 1
+    assert _common.inner_ring_extent(19) == 1
+    assert _common.inner_ring_extent(100) == 5
+
+
+@pytest.mark.parametrize("fn", [create_circular_band_slice, create_elliptical_band_slice,
+                                create_rectangular_band_slice, create_circular_sector_slice,
+                                create_elliptical_sector_slice])
+def test_ring_and_sector_survive_extreme_aspect_ratio(fn):
+    """极扁/极窄素材下圆、椭圆类切片不能崩溃或改变画布尺寸。"""
+    for size in [(1000, 2), (2, 1000), (1, 1), (3, 7)]:
+        im = [Image.new("RGB", size, COLORS[i % len(COLORS)]) for i in range(4)]
+        out = fn(im)
+        assert out.size == size

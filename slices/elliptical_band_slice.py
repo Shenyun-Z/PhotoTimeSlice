@@ -1,9 +1,8 @@
 from typing import Optional
 
 from PIL import Image, ImageDraw
-import math
 
-from ._common import ImageSource, ProgressCallback, iter_with_count
+from ._common import ImageSource, ProgressCallback, inner_ring_extent, iter_with_count, ring_extent
 
 
 def create_elliptical_band_slice(images: ImageSource, progress_callback: ProgressCallback = None,
@@ -16,11 +15,10 @@ def create_elliptical_band_slice(images: ImageSource, progress_callback: Progres
     center_x, center_y = img_w // 2, img_h // 2
     result = Image.new('RGB', (img_w, img_h), (0, 0, 0))
     max_size = max(img_w, img_h)
-    min_size = max(1, max_size // 20)
+    min_size = inner_ring_extent(max_size)
 
     def ring_size(i):
-        # (i+1)/num_images 保证最外圈恰好铺满整图，避免外圈黑边
-        return min_size + (max_size - min_size) * math.sqrt((i + 1) / num_images)
+        return ring_extent(i, num_images, min_size, max_size)
 
     # mask 复用：循环外创建一次，每轮清零后重绘，避免逐图分配全尺寸缓冲
     mask = Image.new('L', (img_w, img_h), 0)
