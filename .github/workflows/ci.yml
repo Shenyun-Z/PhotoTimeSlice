@@ -72,6 +72,10 @@ jobs:
           python-version: "3.12"
       - name: Install pip-audit
         run: pip install pip-audit
-      # 依赖漏洞扫描：requirements.txt 中的版本若命中已知 CVE 则失败
+      # 依赖漏洞扫描：requirements.txt 中的版本若命中已知 CVE 则失败。
+      # 临时豁免 CVE-2026-137940（Pillow ImageMath 整数除/模在 INT32_MIN / -1 时溢出）：
+      # 上游截至 2026-12-25 尚无修复版本（GHSA-rr9w-vmjp-9cg9 的 last_affected 为 13.0.0，
+      # 即当前最新版），且本项目不使用 ImageMath；待 Pillow 发布修复版本后删除此豁免，
+      # 并把 requirements.txt 的 Pillow 下限提到修复版本。
       - name: Audit dependencies
-        run: pip-audit -r requirements.txt
+        run: pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
