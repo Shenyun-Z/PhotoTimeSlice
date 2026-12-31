@@ -174,3 +174,51 @@ def test_extreme_aspect_ratio_photo_fits_end_to_end(tmp_path, out_dir):
     path = cli.run_timeslice(str(folder), str(out_dir), "horizontal", extension="png")
     with Image.open(path) as img:
         assert img.size == (120, 80)
+
+
+@pytest.mark.parametrize("kwargs,keyword", [
+    ({"sort_by": "bogus"}, "sort"),
+    ({"timestamp_source": "bogus"}, "timestamp source"),
+    ({"fit_strategy": "bogus"}, "fit strategy"),
+])
+def test_invalid_enum_options_raise_before_touching_disk(kwargs, keyword, make_photos, tmp_path):
+    """排序/时间戳来源/适配策略拼错时必须报错，不能静默走默认。"""
+    folder = make_photos(n=2)
+    out = tmp_path / "never_created_enum"
+    with pytest.raises(ValueError) as exc:
+        cli.run_timeslice(str(folder), str(out), "vertical", lang="en", **kwargs)
+    assert keyword in str(exc.value).lower()
+    assert not out.exists()
+
+
+def test_validation_helpers_accept_valid_values():
+    assert cli.validate_sort_by("name") == "name"
+    assert cli.validate_timestamp_source("composition") == "composition"
+    assert cli.validate_fit_strategy("stretch") == "stretch"
+
+
+def test_slice_failure_raises_short_timeslice_error_with_detail(tmp_path, out_dir):
+    """切片失败：str(e) 只含简短原因，完整 traceback 放在 .detail（不刷屏 GUI 对话框）。"""
+    folder = tmp_path / "broken"
+    folder.mkdir()
+    (folder / "bad.jpg").write_bytes(b"this is not a jpeg")
+    with pytest.raises(cli.TimesliceError) as exc:
+        cli.run_timeslice(str(folder), str(out_dir), "vertical", lang="en")
+    message = str(exc.value)
+    assert "Traceback" not in message
+    assert "Traceback" in exc.value.detail
+    assert "generate slice" in message.lower()
+
+
+def test_fit_none_size_mismatch_is_timeslice_error(tmp_path, out_dir):
+    from utils import FIT_NONE
+
+    folder = tmp_path / "mismatch"
+    folder.mkdir()
+    Image.new("RGB", (120, 80)).save(folder / "01.jpg")
+    Image.new("RGB", (80, 120)).save(folder / "02.jpg")
+    with pytest.raises(cli.TimesliceError) as exc:
+        cli.run_timeslice(str(folder), str(out_dir), "vertical", fit_strategy=FIT_NONE,
+                          lang="en")
+    assert "Traceback" not in str(exc.value)
+    assert "Traceback" in exc.value.detail

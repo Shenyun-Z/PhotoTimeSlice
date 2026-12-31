@@ -47,10 +47,13 @@ def sanitize_filename(name: str) -> str:
     """过滤文件名中的非法字符，返回安全的基础名称（空时回退为 timeslice）"""
     name = ILLEGAL_FILENAME_CHARS.sub('_', (name or '').strip())
     name = name.strip('. ')
-    # 过滤 Windows 保留设备名（如 CON/PRN/AUX/NUL/COM1/LPT1 等），避免保存失败（#3）
-    stem = name.split('.', 1)[0] if name else ''
+    # 过滤 Windows 保留设备名（如 CON/PRN/AUX/NUL/COM1/LPT1 等），避免保存失败（#3）。
+    # 判定看第一个点之前的部分（"CON.txt" 在 Windows 上同样被当作设备名），
+    # 并去掉首尾空白（"aux .png" 的基名也是 aux）。命中时在整体前面加下划线：
+    # 只加后缀（CON.txt_）基名仍然是 CON，在 Windows 上依旧非法。
+    stem = name.split('.', 1)[0].strip() if name else ''
     if stem.upper() in WINDOWS_RESERVED_NAMES:
-        name = f"{name}_"
+        name = f"_{name}"
     # 限制长度：基础名后面还要拼时间戳 / 切片类型 / 扩展名
     name = truncate_filename(name).strip('. ')
     return name or "timeslice"
@@ -77,16 +80,22 @@ def natural_sort_key(s: str, _nsre=re.compile('([0-9]+)')) -> List[Union[int, st
 
 
 def get_file_creation_time(path: Union[str, Path]) -> float:
-    """获取文件创建时间"""
+    """获取文件创建时间（文件扫描后被删除等 OSError 返回 0.0，不中断排序）"""
     try:
         return os.path.getctime(path)
     except OSError:
-        return os.path.getmtime(path)
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return 0.0
 
 
 def get_file_modification_time(path: Union[str, Path]) -> float:
-    """获取文件修改时间"""
-    return os.path.getmtime(path)
+    """获取文件修改时间（文件消失时返回 0.0，不中断排序）"""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
 
 
 # 支持的图片后缀（按下标小写匹配，大小写不敏感）
@@ -128,9 +137,21 @@ FIT_STRETCH = 'stretch'             # 拉伸铺满
 FIT_NONE = 'none'                   # 不自动适配（尺寸必须一致，否则报错）
 FIT_STRATEGIES = (FIT_SCALE_CENTER, FIT_CROP_CENTER, FIT_STRETCH, FIT_NONE)
 
+# 排序方式 / 时间戳来源的合法取值（cli.run_timeslice 入口校验用，拼错时报错而不是静默走默认）
+SORT_OPTIONS = ('name', 'created_time', 'modified_time')
+TIMESTAMP_SOURCES = ('composition', 'first_capture', 'last_capture',
+                     'first_modified', 'last_modified')
 
-def open_image_single(path: Union[str, Path], lang: str = 'en') -> Image.Image:
-    """打开单张图片（支持 RAW），返回 PIL.Image；失败抛出明确异常"""
+
+def open_image_single(path: Union[str, Path], lang: str = 'en',
+                      max_side: Optional[int] = None) -> Image.Image:
+    """打开单张图片（支持 RAW），返回 PIL.Image；失败抛出明确异常
+
+    max_side：仅用于预览等只需小图的场景。JPEG 等支持 draft() 的格式会以
+    不低于 2×max_side 的尺寸解码（1/2、1/4… 档位），大幅减少解码像素数与
+    内存；最终尺寸由调用方再 thumbnail 到 max_side。像素安全上限仍按原图
+    尺寸检查，不受 draft 影响。
+    """
     translator = get_translator(lang)
     path = Path(path)
     if path.suffix.lower() in RAW_SUFFIXES:
@@ -154,6 +175,13 @@ def open_image_single(path: Union[str, Path], lang: str = 'en') -> Image.Image:
                 raise RuntimeError(
                     f"{translator.tr('图片像素总数超出安全上限，已拒绝加载')}: {path} "
                     f"(max {limit} px)")
+        if max_side:
+            # 预览加速：JPEG 可在解码阶段直接降采样（取 2× 留出缩略图余量），
+            # 对不支持 draft 的格式是 no-op，异常也不影响正常加载
+            try:
+                img.draft("RGB", (max_side * 2, max_side * 2))
+            except Exception:
+                pass
         img.load()  # 强制读取像素数据，尽早暴露损坏文件
         # 按 EXIF Orientation 摆正方向：手机竖拍照片常以横向像素 + 方向标记存储，
         # 不处理会导致切片里出现“躺着”的照片（仅在标记非 1 时才复制，避免无谓内存开销）
@@ -346,11 +374,16 @@ def format_timestamp(dt: datetime) -> str:
 
 
 def compute_timestamp(source: str, input_dir: str, sort_by: str = 'name',
-                      reverse: bool = False, skip_generated: bool = False) -> Optional[str]:
+                      reverse: bool = False, skip_generated: bool = False,
+                      lang: str = 'en') -> Optional[str]:
     """
     根据 source 计算文件名时间戳字符串，无可用照片时返回 None。
     source: first_capture / last_capture / first_modified / last_modified / composition
+    未知 source 抛出 ValueError（不再静默当成 last_modified）。
     """
+    if source not in TIMESTAMP_SOURCES:
+        translator = get_translator(lang)
+        raise ValueError(f"{translator.tr('不支持的时间戳来源:')} {source}")
     if source == 'composition':
         return format_timestamp(datetime.now())
 
@@ -369,8 +402,14 @@ def compute_timestamp(source: str, input_dir: str, sort_by: str = 'name',
     if source in ('first_capture', 'last_capture'):
         dt = get_exif_capture_time(target)
         if dt is None:
-            dt = datetime.fromtimestamp(os.path.getmtime(target))
+            try:
+                dt = datetime.fromtimestamp(os.path.getmtime(target))
+            except OSError:
+                return None
     else:
-        dt = datetime.fromtimestamp(os.path.getmtime(target))
+        try:
+            dt = datetime.fromtimestamp(os.path.getmtime(target))
+        except OSError:
+            return None
 
     return format_timestamp(dt)

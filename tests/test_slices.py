@@ -6,7 +6,7 @@ from PIL import Image
 from slices import (_common, create_circular_band_slice, create_circular_sector_slice,
                     create_elliptical_band_slice, create_elliptical_sector_slice,
                     create_horizontal_s_slice, create_horizontal_slice,
-                    create_rectangular_band_slice, create_vertical_s_slice,
+                    create_rectangular_band_slice, create_slice, create_vertical_s_slice,
                     create_vertical_slice)
 
 W, H, N = 240, 180, 6
@@ -183,3 +183,40 @@ def test_ring_and_sector_survive_extreme_aspect_ratio(fn):
         im = [Image.new("RGB", size, COLORS[i % len(COLORS)]) for i in range(4)]
         out = fn(im)
         assert out.size == size
+
+
+# ===================== create_slice 统一调度 =====================
+@pytest.mark.parametrize("slice_type,direct", [
+    ("vertical", lambda im, **k: create_vertical_slice(im, "left", True, **k)),
+    ("horizontal", lambda im, **k: create_horizontal_slice(im, "top", False, **k)),
+    ("circular_sector", lambda im, **k: create_circular_sector_slice(im, True, **k)),
+    ("elliptical_sector", lambda im, **k: create_elliptical_sector_slice(im, False, **k)),
+    ("elliptical_band", lambda im, **k: create_elliptical_band_slice(im, **k)),
+    ("rectangular_band", lambda im, **k: create_rectangular_band_slice(im, **k)),
+    ("circular_band", lambda im, **k: create_circular_band_slice(im, **k)),
+    ("vertical_s", lambda im, **k: create_vertical_s_slice(im, "left", True, **k)),
+    ("horizontal_s", lambda im, **k: create_horizontal_s_slice(im, "top", False, **k)),
+])
+def test_create_slice_matches_direct_call(slice_type, direct):
+    """统一调度入口传参与直接调用各切片函数逐像素一致（含 position/linear 语义）。"""
+    position = "left" if slice_type.startswith("vertical") else "top"
+    linear = slice_type in ("vertical", "circular_sector", "vertical_s")
+    if slice_type.startswith("horizontal"):
+        position, linear = "top", False
+    out = create_slice(slice_type, imgs(), position=position, linear=linear, num_images=N)
+    ref = direct(imgs(), num_images=N)
+    assert out.size == ref.size
+    assert out.tobytes() == ref.tobytes()
+
+
+def test_create_slice_forwards_progress_and_num_images():
+    seen = []
+    create_slice("vertical", imgs(), progress_callback=seen.append, num_images=N)
+    # 每个样本至少上报一次（首张可能从 0 开始）
+    assert len(seen) >= N and seen[-1] >= N - 1
+
+
+def test_create_slice_rejects_unknown_type():
+    with pytest.raises(ValueError) as exc:
+        create_slice("diagonal", imgs())
+    assert "Unknown slice type" in str(exc.value)

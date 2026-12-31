@@ -214,7 +214,7 @@ def test_circular_hint_shown_for_wide_photos_only(gui, app, make_photos, out_dir
     assert str(gui_module.PREVIEW_MAX_IMAGES) in gui.preview_status_label.text()
 
     gui.type_combo.setCurrentIndex(0)  # vertical
-    base = gui.tr("实时预览（使用前 {n} 张图片）").format(n=gui_module.PREVIEW_MAX_IMAGES)
+    base = gui.tr("实时预览（均匀抽样 {n} 张图片）").format(n=gui_module.PREVIEW_MAX_IMAGES)
     assert _wait_status(gui, app, lambda t: t == base and hint not in t), gui.preview_status_label.text()
 
 
@@ -238,3 +238,92 @@ def test_input_path_not_a_directory_shows_clear_error(gui, make_photos, out_dir,
     assert ("不是目录" in err) or ("not a directory" in err), err
     assert "没有找到图片" not in err and "No images found" not in err
     assert gui.error_log.toPlainText().strip() != ""
+
+
+def test_pick_preview_paths_evenly_samples_including_ends():
+    """预览抽样：从全部路径均匀取 N 张，首尾必选，保持原有顺序且不重复。"""
+    import gui as gui_module
+
+    paths = [f"img_{i:02d}.jpg" for i in range(30)]
+    picked = gui_module.pick_preview_paths(paths, gui_module.PREVIEW_MAX_IMAGES)
+    assert len(picked) == gui_module.PREVIEW_MAX_IMAGES
+    assert picked[0] == paths[0] and picked[-1] == paths[-1]
+    assert picked == sorted(picked, key=paths.index)
+    assert len(set(picked)) == len(picked)
+    # 少于上限时原样返回
+    assert gui_module.pick_preview_paths(paths[:3], 8) == paths[:3]
+    assert gui_module.pick_preview_paths([], 8) == []
+    assert gui_module.pick_preview_paths(paths, 1) == [paths[0]]
+
+
+def test_out_of_range_saved_combos_are_clamped(app):
+    """损坏/旧版的越界 QSettings 索引不能把下拉框变成空白（-1）。"""
+    import gui as gui_module
+
+    settings = QSettings("TimeslicePhotoGenerator", "Settings")
+    settings.clear()
+    settings.setValue("type_index", 99)
+    settings.setValue("position_index", -3)
+    settings.setValue("sort_index", 42)
+    settings.setValue("extension_index", -1)
+    settings.setValue("fit_index", 77)
+    settings.setValue("timestamp_source_index", 100)
+    settings.sync()
+    w = gui_module.TimesliceGUI()
+    try:
+        assert w.type_combo.currentIndex() == 0
+        assert w.position_combo.currentIndex() >= 0
+        assert w.sort_combo.currentIndex() == 0
+        assert w.extension_combo.currentIndex() == 0
+        assert w.fit_combo.currentIndex() == 0
+        assert w.timestamp_source_combo.currentIndex() == 4
+        assert w.type_combo.currentText() != ""
+        assert w._current_slice_type() == "vertical"
+    finally:
+        w.close()
+        settings.clear()
+        settings.sync()
+
+
+def test_worker_skips_generated_outputs_when_dirs_are_same(gui, app, make_photos, tmp_path):
+    """输入==输出目录时，进度总数不应把上次生成的成品算进去。"""
+    import gui as gui_module
+
+    folder = make_photos(n=4, size=(120, 90), dir_name="same_dirs")
+    # 先直接生成一张成品落在同一目录
+    import cli
+    cli.run_timeslice(str(folder), str(folder), "vertical", extension="png")
+    gui.input_dir_edit.setText(str(folder))
+    gui.output_dir_edit.setText(str(folder))
+    gui.basename_edit.setText("same_dirs_ui")
+
+    result = {}
+    totals = []
+    gui.process_images()
+    worker = gui.worker
+    assert worker is not None
+    worker.total_signal.connect(totals.append)
+    worker.finished_signal.connect(lambda p: result.setdefault("out", p))
+    worker.error_signal.connect(lambda e: result.setdefault("err", e))
+    deadline = time.time() + 15
+    while time.time() < deadline and not result:
+        app.processEvents()
+        time.sleep(0.01)
+
+    assert "err" not in result, result.get("err")
+    assert totals and totals[0] == 4
+    assert result.get("out", "").endswith(".jpg")
+
+    # 预览线程在只剩成品的目录里给出明确提示（而不是“没有找到图片”）
+    params = gui._get_current_preview_params()
+    assert params["skip_generated"] is True
+    only_out = tmp_path / "only_out"
+    only_out.mkdir()
+    cli.run_timeslice(str(folder), str(only_out), "vertical", extension="png")
+    params2 = dict(params)
+    params2.update({"input_dir": str(only_out), "skip_generated": True, "lang": "en"})
+    got = {}
+    preview = gui_module.PreviewWorker(params2, 7)
+    preview.preview_failed.connect(lambda msg, seq: got.update(error=msg))
+    preview.run()
+    assert "generated" in got.get("error", "").lower(), got

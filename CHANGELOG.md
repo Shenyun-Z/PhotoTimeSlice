@@ -2,6 +2,54 @@
 
 > 版本号自 v5.0 起统一以 5 开头，此后按次版本递增（v5.1、v5.2、v5.3、v5.4、v5.5、v5.6 …）。
 
+## v5.8 — 2026-12-31
+
+### 修复
+- **Windows 保留设备名清理不彻底**：`sanitize_filename("CON")` 只加后缀（`CON_`），但 `CON.txt` 的基名
+  仍是 `CON`；`"aux .png"`（基名带空格）也没识别。现在按第一个点之前的基名（去首尾空白）判定，
+  命中时整体前置下划线（`_CON` / `_con.txt` / `_AUX .png`）。
+- **枚举参数拼错时静默走默认**：`run_timeslice()` 未校验 `sort_by` / `timestamp_source` / `fit_strategy`，
+  `sort_by="bogus"` 会静默按文件名排、`timestamp_source="bogus"` 静默当成最后修改时间、
+  `fit_strategy="bogus"` 在尺寸一致时甚至能跑通。现新增 `validate_sort_by()` /
+  `validate_timestamp_source()` / `validate_fit_strategy()`，入口在触碰文件系统前抛 `ValueError`（带翻译）；
+  `utils.SORT_OPTIONS` / `TIMESTAMP_SOURCES` 收敛合法取值，`utils.compute_timestamp()` 遇未知来源也改为抛错。
+- **输入目录==输出目录时进度条总数偏大**：`TimesliceWorker` 统计总数时没传 `skip_generated`，
+  会把上次生成的成品算进去；`process_images()` 参数补上 `skip_generated`，Worker 统计与实际处理数一致，
+  仅含成品的目录也改为与 `cli.py` 一致的专用提示（预览线程同步补上）。
+- **损坏/旧版设置把下拉框变空白**：`QSettings` 里残留越界索引（如 `type_index=99`、`-5`）时
+  `QComboBox.setCurrentIndex()` 会把当前索引置为 `-1`、显示空白，按文本反查内部类型会静默退回默认。
+  新增 `_clamp_combo_index()`，`_load_ui_settings()` / `_restore_ui_state()` 的全部下拉框索引统一回夹。
+- **排序期间文件消失会中断出图**：`get_file_creation_time()` / `get_file_modification_time()` /
+  `compute_timestamp()` 里的 `os.path.getmtime()` 抛 `OSError` 时未处理；现分别回退 `0.0` / `None`。
+- **错误对话框被完整 traceback 刷屏**：`run_timeslice()` 原来把 `traceback.format_exc()` 拼进异常文本，
+  GUI 错误日志显示整屏调用栈。现抛 `cli.TimesliceError`：`str(e)` 只含简短原因，完整 traceback
+  保存在 `.detail`（调试用，不进入界面）。
+
+### 新增
+- **预览均匀抽样**：以前只取前 8 张，环形切片只看得到最内几圈、线性切片只看得到前段。新增
+  `gui.pick_preview_paths()` 从全部素材均匀抽取 `PREVIEW_MAX_IMAGES` 张（首尾必选），状态栏文案
+  改为「实时预览（均匀抽样 {n} 张图片）」/ 英文对应（旧「使用前 {n} 张图片」条目已移除）。
+- **预览 JPEG 解码降采样**：`open_image_single()` 新增可选 `max_side`，在像素上限检查之后调用
+  `Image.draft()`；`PreviewWorker` 传 `PREVIEW_MAX_SIDE`，大图缩略图不再先解全尺寸。
+  本机 6000×4000 JPEG 出 320px 缩略图：全尺寸解码 66.2 ms → draft 16.4 ms（同条件 3 次均值）。
+
+### 工程
+- 新增统一调度 `slices.create_slice(slice_type, images, ...)`（单张 `_SLICE_SPEC` 表，按
+  position_linear / linear / plain 三种签名转发）；`cli.run_timeslice()` 与 `gui.PreviewWorker`
+  共用这一份分发，移除两处重复的 9 分支 if/elif（参数语义由逐像素一致性测试锁定）。
+- `gui.update_controls_state()` / `update_position_combo_state()` 改为数据驱动
+  （`SLICE_CONTROL_SPEC` / `POSITION_KIND_KEYS`），按内部切片类型而非翻译文本判断，行为不变。
+- `cli.py` 临时文件改用 `tempfile.mkstemp()` 生成进程内唯一名 + `os.replace()`，
+  同进程多线程同时处理同名输出不再共用同一 `.name.pid.tmp`。
+- 语言包：新增 2 条校验提示、更新预览文案 key（中英同步）；清理 38 条旧 CLI 时代已无任何引用的
+  死 key（每包 162 → 126 条）。`tests/test_i18n.py` 的 `tr()` 正则覆盖单双引号，并新增
+  「语言包无冗余 key」门禁。
+- 测试 185 → **216 项**（GUI 12 → 15 项）：保留设备名带扩展名、缺失文件时间回退、枚举校验、
+  `TimesliceError.detail`、`create_slice` 逐像素对照、预览抽样、越界设置回夹、同目录总数与仅成品提示等。
+- 真机冒烟（云电脑 Xvnc :99，xcb 平台）32 → **36 项**全通过：新增 40 张素材抽样预览、
+  仅成品目录专用提示、错误日志不含 traceback 等检查；截图新增 `06-preview-sampled.png`。
+- README / SECURITY.md 同步更新。
+
 ## v5.7 — 2026-12-25
 
 ### 修复

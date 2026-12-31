@@ -30,17 +30,34 @@ def test_no_empty_translation(packs):
 
 
 def test_all_tr_literals_have_keys(packs):
-    """代码里 tr("...") 出现的字面量都要在语言包里有对应条目。"""
+    """代码里 tr("...") / tr('...') 出现的字面量都要在语言包里有对应条目。"""
     zh, en = packs
     used = set()
-    pattern = re.compile(r'(?:self\.|translator\.)?tr\(\s*"((?:[^"\\]|\\.)*)"')
+    pattern = re.compile(
+        r'''(?:self\.|translator\.)?tr\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')''')
     for fname in ("gui.py", "cli.py", "utils.py"):
         src = open(os.path.join(ROOT, fname), encoding="utf-8").read()
-        used |= set(pattern.findall(src))
-    # 代码中的转义引号还原
-    used = {u.replace('\\"', '"') for u in used}
+        for double_quoted, single_quoted in pattern.findall(src):
+            literal = double_quoted or single_quoted
+            used.add(literal.replace('\\"', '"').replace("\\'", "'"))
     missing = sorted(u for u in used if u not in zh or u not in en)
     assert not missing, f"缺少翻译键: {missing[:8]}"
+
+
+def test_no_orphan_keys_in_language_packs(packs):
+    """语言包里的每个 key 都要在应用代码里被引用（字面量或映射表），防止死条目累积。"""
+    zh, _ = packs
+    chunks = []
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames
+                       if d not in (".git", "languages", "tests", "__pycache__")]
+        for fname in filenames:
+            if fname.endswith(".py"):
+                with open(os.path.join(dirpath, fname), encoding="utf-8") as fh:
+                    chunks.append(fh.read())
+    blob = "\n".join(chunks).replace('\\"', '"')
+    orphans = sorted(k for k in zh if k not in blob)
+    assert not orphans, f"语言包存在未引用的冗余 key: {orphans[:8]}"
 
 
 def test_translator_falls_back_to_key():

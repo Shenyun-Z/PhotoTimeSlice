@@ -44,12 +44,67 @@ def test_missing_dir_returns_empty():
 @pytest.mark.parametrize("raw,expected", [
     ("a/b:c*d", "a_b_c_d"),
     ("  spaced  ", "spaced"),
-    ("CON", "CON_"),
+    ("CON", "_CON"),
+    ("con.txt", "_con.txt"),
+    ("AUX .png", "_AUX .png"),
+    ("nul", "_nul"),
+    ("CONSOLE", "CONSOLE"),
     ("", "timeslice"),
     ("...", "timeslice"),
 ])
 def test_sanitize_filename(raw, expected):
     assert utils.sanitize_filename(raw) == expected
+
+
+def test_sanitize_filename_reserved_name_includes_extension():
+    """Windows 上 "con.txt" / "aux .png" 同样被当作设备名：基名判定 + 前缀下划线。"""
+    for raw in ("CON.txt", "aux .png", "Com1", "LPT1.tar.gz"):
+        cleaned = utils.sanitize_filename(raw)
+        stem = cleaned.split(".", 1)[0].strip().upper()
+        assert stem not in utils.WINDOWS_RESERVED_NAMES, cleaned
+        # 生成的完整文件名（含扩展名）在 Windows 上不再是保留设备名
+        assert cleaned.startswith("_")
+
+
+def test_missing_file_time_helpers_return_zero(tmp_path):
+    missing = tmp_path / "gone.jpg"
+    assert utils.get_file_creation_time(missing) == 0.0
+    assert utils.get_file_modification_time(missing) == 0.0
+
+
+def test_compute_timestamp_rejects_unknown_source(make_photos):
+    folder = make_photos(n=2)
+    with pytest.raises(ValueError) as exc:
+        utils.compute_timestamp("bogus", str(folder), lang="en")
+    assert "Unsupported timestamp source" in str(exc.value)
+
+
+def test_sort_and_timestamp_constants_cover_public_contract():
+    assert utils.SORT_OPTIONS == ('name', 'created_time', 'modified_time')
+    assert utils.TIMESTAMP_SOURCES == ('composition', 'first_capture', 'last_capture',
+                                       'first_modified', 'last_modified')
+
+
+def test_open_image_single_max_side_downsamples_jpeg(tmp_path):
+    """预览传 max_side 时 JPEG 应在解码阶段降采样（draft），而非先解全尺寸再缩。"""
+    path = tmp_path / "big.jpg"
+    Image.new("RGB", (1200, 900), (10, 20, 30)).save(path, quality=90)
+    full = utils.open_image_single(path)
+    assert full.size == (1200, 900)
+
+    small = utils.open_image_single(path, max_side=64)
+    # draft 取 2×max_side 目标：解码结果的宽高应远小于原图，且不小于 2×max_side 附近
+    assert small.size[0] <= 400 and small.size[1] <= 400
+    assert abs(small.size[0] / small.size[1] - 4 / 3) < 0.02
+    assert small.getpixel((10, 10))[:3] == (10, 20, 30)
+
+
+def test_open_image_single_max_side_works_for_png(tmp_path):
+    """不支持 draft 的格式传 max_side 也应正常打开（draft 为 no-op）。"""
+    path = tmp_path / "pic.png"
+    Image.new("RGB", (800, 600), (200, 100, 50)).save(path)
+    img = utils.open_image_single(path, max_side=64)
+    assert img.size == (800, 600)
 
 
 def test_sanitize_filename_caps_length():

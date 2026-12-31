@@ -22,6 +22,7 @@ if application_path not in sys.path:
 
 from cli import run_timeslice
 from i18n import Translator, get_translator  # 导入翻译器
+from slices import create_slice
 from utils import (
     FIT_SCALE_CENTER, FIT_CROP_CENTER, FIT_STRETCH, FIT_NONE,
     ensure_input_dir, fit_image, get_sorted_image_paths, open_image_single
@@ -29,11 +30,35 @@ from utils import (
 
 
 # ===================== 实时预览参数 =====================
-PREVIEW_MAX_IMAGES = 8      # 预览最多取前若干张缩略图
+PREVIEW_MAX_IMAGES = 8      # 预览最多取若干张缩略图（从全部图片中均匀抽样）
 PREVIEW_MAX_SIDE = 320      # 预览缩略图最长边（像素）
 # 圆形类切片以图片短边为直径：长宽比达到该值时在预览状态里提示两侧留黑
 CIRCULAR_ASPECT_HINT_RATIO = 1.5
 CIRCULAR_SLICE_TYPES = frozenset({"circular_sector", "circular_band"})
+
+
+def pick_preview_paths(paths, max_images: int):
+    """从排序后的全部路径里均匀抽取至多 max_images 张（首尾必选）。
+
+    只取前 N 张会让预览看不到序列后半段：环形切片只能看到最内几圈、
+    线性切片只能看到前段位置。均匀抽样让少而精的缩略图覆盖整组素材。
+    """
+    paths = list(paths)
+    if max_images <= 0 or not paths:
+        return []
+    if len(paths) <= max_images:
+        return paths
+    if max_images == 1:
+        return [paths[0]]
+    last = len(paths) - 1
+    picked = []
+    seen = set()
+    for i in range(max_images):
+        index = round(i * last / (max_images - 1))
+        if index not in seen:
+            seen.add(index)
+            picked.append(paths[index])
+    return picked
 
 
 # ===================== 本地化映射常量（i18n key -> 内部值） =====================
@@ -106,6 +131,26 @@ FIT_MAP = {
     "不自动适配": FIT_NONE,
 }
 
+# 位置下拉框选项（按方向分组，顺序即下拉框顺序；值均为 i18n key）
+POSITION_KIND_KEYS = {
+    "vertical": ("左侧", "居中", "右侧"),
+    "horizontal": ("顶部", "居中", "底部"),
+}
+
+# 切片类型 -> (位置方向 None=不可用, 线性模式是否可用, 线性上标签 key, 线性下标签 key)
+SLICE_CONTROL_SPEC = {
+    "vertical": ("vertical", True, "取每张照片的同一位置后拼接", "取每张照片的不同位置后拼接"),
+    "horizontal": ("horizontal", True, "取每张照片的同一位置后拼接", "取每张照片的不同位置后拼接"),
+    "vertical_s": ("vertical", True, "取每张照片的同一位置后拼接", "取每张照片的不同位置后拼接"),
+    "horizontal_s": ("horizontal", True, "取每张照片的同一位置后拼接", "取每张照片的不同位置后拼接"),
+    "circular_sector": (None, True, "取每张照片的同一大小后拼接", "取每张照片的不同大小后拼接"),
+    "elliptical_sector": (None, True, "取每张照片的同一大小后拼接", "取每张照片的不同大小后拼接"),
+    "elliptical_band": (None, False, "", "该切片类型不使用此选项"),
+    "rectangular_band": (None, False, "", "该切片类型不使用此选项"),
+    "circular_band": (None, False, "", "该切片类型不使用此选项"),
+}
+DEFAULT_SLICE_CONTROLS = (None, False, "", "该切片类型不使用此选项")
+
 
 def open_in_default_viewer(path):
     """用系统默认程序打开文件（跨 Windows / macOS / Linux）"""
@@ -144,15 +189,22 @@ class TimesliceWorker(QThread):
             # 输入目录不存在 / 不是目录：给出明确提示（否则会误报成“没有找到图片”）
             ensure_input_dir(input_dir, lang)
 
-            # 仅列举路径统计总数，不加载像素；加载交由 run_timeslice 单次完成（#1）
+            # 仅列举路径统计总数，不加载像素；加载交由 run_timeslice 单次完成（#1）。
+            # 输出目录==输入目录时跳过上次生成的成品，否则进度条总数会偏大
+            skip_generated = self.params.get('skip_generated', False)
             image_paths = get_sorted_image_paths(
                 input_dir,
                 self.params['sort_by'],
-                self.params['reverse'])
+                self.params['reverse'],
+                skip_generated=skip_generated)
             total_images = len(image_paths)
             self.total_signal.emit(total_images)
 
             if total_images == 0:
+                if skip_generated and get_sorted_image_paths(
+                        input_dir, self.params['sort_by'], self.params['reverse']):
+                    raise Exception(self.tr(
+                        "输入目录中只有本工具生成的成品，请更换素材目录或指定其它输出目录"))
                 raise Exception(self.tr("输入目录中没有找到图片"))
 
             self.log_signal.emit(self.tr("找到 {n} 张图片，开始处理...").format(n=total_images))
@@ -211,79 +263,52 @@ class PreviewWorker(QThread):
 
     def run(self):
         try:
-            from slices import (
-                create_vertical_slice,
-                create_horizontal_slice,
-                create_circular_sector_slice,
-                create_elliptical_sector_slice,
-                create_elliptical_band_slice,
-                create_rectangular_band_slice,
-                create_circular_band_slice,
-                create_vertical_s_slice,
-                create_horizontal_s_slice
-            )
+            lang = self.params.get('lang', 'en')
             input_dir = self.params['input_dir']
             sort_by = self.params['sort_by']
             reverse = self.params['reverse']
             fit_strategy = self.params.get('fit_strategy', FIT_SCALE_CENTER)
             max_images = self.params.get('max_images', PREVIEW_MAX_IMAGES)
             preview_max_side = self.params.get('preview_max_side', PREVIEW_MAX_SIDE)
-
-            paths = get_sorted_image_paths(
+            all_paths = get_sorted_image_paths(
                 input_dir, sort_by, reverse,
                 skip_generated=self.params.get('skip_generated', False))
-            paths = paths[:max_images]
+            # 均匀抽样而不是只取前 N 张：覆盖整组素材（环形看得到外圈、线性看得到后段）
+            paths = pick_preview_paths(all_paths, max_images)
             if not paths:
+                translator = get_translator(lang)
                 # 目录里只有本工具生成的成品时（skip_generated 过滤掉了），
-                # 给一句能看懂的提示，而不是英文的 "no images"
-                translator = get_translator(self.params.get('lang', 'en'))
+                # 给一句能看懂的提示，而不是“没有找到图片”
+                if self.params.get('skip_generated') and get_sorted_image_paths(
+                        input_dir, sort_by, reverse):
+                    raise Exception(translator.tr(
+                        "输入目录中只有本工具生成的成品，请更换素材目录或指定其它输出目录"))
                 raise Exception(translator.tr("输入目录中没有找到图片"))
 
-            # 流式加载缩略图并统一尺寸（支持中断请求，避免语言切换/关窗时阻塞）
+            # 流式加载缩略图并统一尺寸（支持中断请求，避免语言切换/关窗时阻塞）。
+            # 预览只需要最长边 preview_max_side，传 max_side 让 JPEG 解码阶段直接降采样
             thumbs = []
             base_size = None
             for path in paths:
                 if self.isInterruptionRequested():
                     return
-                img = open_image_single(path, self.params.get('lang', 'en'))
+                img = open_image_single(path, lang, max_side=preview_max_side)
                 img.thumbnail((preview_max_side, preview_max_side), Image.LANCZOS)
                 img = img.convert('RGB')
                 if base_size is None:
                     base_size = img.size
                 else:
-                    img = fit_image(img, base_size, fit_strategy,
-                                    lang=self.params.get('lang', 'en'))
+                    img = fit_image(img, base_size, fit_strategy, lang=lang)
                 thumbs.append(img)
 
             slice_type = self.params['slice_type']
             position = self.params.get('position', 'center')
             linear = self.params.get('linear', False)
-            num_images = len(thumbs)
-
-            if slice_type == "vertical":
-                result = create_vertical_slice(thumbs, position, linear, num_images=num_images)
-            elif slice_type == "horizontal":
-                result = create_horizontal_slice(thumbs, position, linear, num_images=num_images)
-            elif slice_type == "circular_sector":
-                result = create_circular_sector_slice(thumbs, linear, num_images=num_images)
-            elif slice_type == "elliptical_sector":
-                result = create_elliptical_sector_slice(thumbs, linear, num_images=num_images)
-            elif slice_type == "elliptical_band":
-                result = create_elliptical_band_slice(thumbs, num_images=num_images)
-            elif slice_type == "rectangular_band":
-                result = create_rectangular_band_slice(thumbs, num_images=num_images)
-            elif slice_type == "circular_band":
-                result = create_circular_band_slice(thumbs, num_images=num_images)
-            elif slice_type == "vertical_s":
-                result = create_vertical_s_slice(thumbs, position, linear, num_images=num_images)
-            elif slice_type == "horizontal_s":
-                result = create_horizontal_s_slice(thumbs, position, linear, num_images=num_images)
-            else:
-                translator = get_translator(self.params.get('lang', 'en'))
-                raise ValueError(f"{translator.tr('未知切片类型:')} {slice_type}")
+            result = create_slice(slice_type, thumbs, position=position, linear=linear,
+                                  num_images=len(thumbs))
 
             if result is None:
-                translator = get_translator(self.params.get('lang', 'en'))
+                translator = get_translator(lang)
                 raise Exception(translator.tr("切片生成函数返回了 None，可能是内存不足或算法错误"))
 
             # 只回传 Pillow 图像，QPixmap 由 GUI 线程转换（工作线程创建 QPixmap 不受支持）
@@ -449,6 +474,22 @@ class TimesliceGUI(QMainWindow):
     )
     _UI_SETTING_FLAGS = ('linear', 'reverse', 'auto_open', 'timestamp', 'slice_type')
 
+    @staticmethod
+    def _clamp_combo_index(combo, index, default: int = 0) -> int:
+        """把持久化/外部传入的下标夹到 [0, count-1]；越界或损坏时回退 default。
+
+        QComboBox.setCurrentIndex 越界（如旧版本设置残留的 99、-5）会让当前
+        索引变成 -1、显示空白，后续按文本反查内部值会静默退回默认切片类型。
+        """
+        count = combo.count()
+        if count <= 0:
+            return 0
+        if not isinstance(index, int) or isinstance(index, bool):
+            index = default
+        if index < 0 or index >= count:
+            index = default
+        return min(max(index, 0), count - 1)
+
     def _load_ui_settings(self):
         """恢复上次关闭时的界面设置（只恢复索引与开关，文本按当前语言重建）"""
         st = self.settings
@@ -457,13 +498,18 @@ class TimesliceGUI(QMainWindow):
             self.output_dir_edit.setText(st.value('output_dir', '', type=str) or '')
             self.basename_edit.setText(st.value('basename', 'timeslice', type=str) or 'timeslice')
             # 先恢复切片类型（其信号会重建位置选项），再恢复其余控件
-            self.type_combo.setCurrentIndex(st.value('type_index', 0, type=int))
-            self.position_combo.setCurrentIndex(st.value('position_index', 1, type=int))
-            self.sort_combo.setCurrentIndex(st.value('sort_index', 0, type=int))
-            self.extension_combo.setCurrentIndex(st.value('extension_index', 0, type=int))
-            self.fit_combo.setCurrentIndex(st.value('fit_index', 0, type=int))
-            self.timestamp_source_combo.setCurrentIndex(
-                st.value('timestamp_source_index', 4, type=int))
+            self.type_combo.setCurrentIndex(self._clamp_combo_index(
+                self.type_combo, st.value('type_index', 0, type=int), 0))
+            self.position_combo.setCurrentIndex(self._clamp_combo_index(
+                self.position_combo, st.value('position_index', 1, type=int), 1))
+            self.sort_combo.setCurrentIndex(self._clamp_combo_index(
+                self.sort_combo, st.value('sort_index', 0, type=int), 0))
+            self.extension_combo.setCurrentIndex(self._clamp_combo_index(
+                self.extension_combo, st.value('extension_index', 0, type=int), 0))
+            self.fit_combo.setCurrentIndex(self._clamp_combo_index(
+                self.fit_combo, st.value('fit_index', 0, type=int), 0))
+            self.timestamp_source_combo.setCurrentIndex(self._clamp_combo_index(
+                self.timestamp_source_combo, st.value('timestamp_source_index', 4, type=int), 4))
             for key in self._UI_SETTING_FLAGS:
                 widget = {'linear': self.linear_switch,
                           'reverse': self.reverse_check,
@@ -841,19 +887,25 @@ class TimesliceGUI(QMainWindow):
         self.basename_edit.setText(state['basename'])
 
         # 先恢复切片类型（会触发 update_controls_state 重建位置/线性选项）
-        self.type_combo.setCurrentIndex(state['type_index'])
-        # 再恢复位置索引（与类型选项顺序一致）
-        self.position_combo.setCurrentIndex(state['position_index'])
+        self.type_combo.setCurrentIndex(self._clamp_combo_index(
+            self.type_combo, state['type_index'], 0))
+        # 再恢复位置索引（与类型选项顺序一致，越界时回退居中）
+        self.position_combo.setCurrentIndex(self._clamp_combo_index(
+            self.position_combo, state['position_index'], 1))
 
-        self.sort_combo.setCurrentIndex(state['sort_index'])
-        self.extension_combo.setCurrentIndex(state['extension_index'])
-        self.fit_combo.setCurrentIndex(state['fit_index'])
+        self.sort_combo.setCurrentIndex(self._clamp_combo_index(
+            self.sort_combo, state['sort_index'], 0))
+        self.extension_combo.setCurrentIndex(self._clamp_combo_index(
+            self.extension_combo, state['extension_index'], 0))
+        self.fit_combo.setCurrentIndex(self._clamp_combo_index(
+            self.fit_combo, state['fit_index'], 0))
         self.linear_switch.setChecked(state['linear'])
         self.reverse_check.setChecked(state['reverse'])
         self.auto_open_check.setChecked(state['auto_open'])
         self.timestamp_check.setChecked(state['timestamp'])
         self.slice_type_check.setChecked(state['slice_type'])
-        self.timestamp_source_combo.setCurrentIndex(state['timestamp_source_index'])
+        self.timestamp_source_combo.setCurrentIndex(self._clamp_combo_index(
+            self.timestamp_source_combo, state['timestamp_source_index'], 4))
 
         # 刷新依赖状态与文件名预览
         self.update_timestamp_source_state()
@@ -1334,143 +1386,33 @@ class TimesliceGUI(QMainWindow):
         self.timestamp_source_combo.setEnabled(enabled)
         self.update_filename_preview()
 
-    def update_controls_state(self, index):
-        """更新控件状态"""
-        slice_type = self.type_combo.currentText()
-
+    def update_controls_state(self, index=None):
+        """按当前切片类型重建位置选项与线性模式文案（数据驱动，不按翻译文本分支）"""
         # 保存当前选中的位置（如果有）
         current_position = self.position_combo.currentText()
+        position_kind, linear_enabled, top_key, bottom_key = SLICE_CONTROL_SPEC.get(
+            self._current_slice_type(), DEFAULT_SLICE_CONTROLS)
 
-        # 根据切片类型更新位置选项和线性模式设置
-        if slice_type == self.tr("垂直切片"):
-            # 垂直切片：左侧、居中、右侧
-            self.position_combo.clear()
-            self.position_combo.addItems([
-                self.tr("左侧"),
-                self.tr("居中"),
-                self.tr("右侧")
-            ])
-            # 恢复之前选择的位置（如果存在）
+        # 重建位置选项：有方向的位置类型列左/中/右或顶/中/底，其余类型只有不可用的“居中”
+        self.position_combo.blockSignals(True)
+        self.position_combo.clear()
+        positions = [self.tr(key) for key in POSITION_KIND_KEYS.get(position_kind, ())]
+        if positions:
+            self.position_combo.addItems(positions)
+            # 恢复之前选择的位置（如果存在），否则默认居中
             position_index = self.position_combo.findText(current_position)
-            if position_index >= 0:
-                self.position_combo.setCurrentIndex(position_index)
-            else:
-                self.position_combo.setCurrentIndex(1)  # 默认居中
-
-            # 垂直切片：线性模式控制是否从同一竖条位置裁切
-            self.linear_switch.setEnabled(True)
-            self.linear_top_label.setText(self.tr("取每张照片的同一位置后拼接"))
-            self.linear_bottom_label.setText(self.tr("取每张照片的不同位置后拼接"))
-            self.linear_switch.setChecked(False)
-            self.refresh_linear_labels()
-
-        elif slice_type == self.tr("水平切片"):
-            # 水平切片：顶部、居中、底部
-            self.position_combo.clear()
-            self.position_combo.addItems([
-                self.tr("顶部"),
-                self.tr("居中"),
-                self.tr("底部")
-            ])
-            # 恢复之前选择的位置（如果存在）
-            position_index = self.position_combo.findText(current_position)
-            if position_index >= 0:
-                self.position_combo.setCurrentIndex(position_index)
-            else:
-                self.position_combo.setCurrentIndex(1)  # 默认居中
-
-            # 水平切片：线性模式控制是否从同一横条位置裁切
-            self.linear_switch.setEnabled(True)
-            self.linear_top_label.setText(self.tr("取每张照片的同一位置后拼接"))
-            self.linear_bottom_label.setText(self.tr("取每张照片的不同位置后拼接"))
-            self.linear_switch.setChecked(False)
-            self.refresh_linear_labels()
-
-        elif slice_type == self.tr("圆形扇形切片"):
-            # 位置选项不可用
-            self.position_combo.clear()
-            self.position_combo.addItem(self.tr("居中"))
-            self.position_combo.setCurrentIndex(0)
-            self.position_combo.setEnabled(False)
-
-            # 圆形扇形切片：线性模式控制是否从同一扇形大小裁切
-            self.linear_switch.setEnabled(True)
-            self.linear_top_label.setText(self.tr("取每张照片的同一大小后拼接"))
-            self.linear_bottom_label.setText(self.tr("取每张照片的不同大小后拼接"))
-            self.linear_switch.setChecked(False)
-            self.refresh_linear_labels()
-
-        elif slice_type == self.tr("椭圆形扇形切片"):
-            # 位置选项不可用
-            self.position_combo.clear()
-            self.position_combo.addItem(self.tr("居中"))
-            self.position_combo.setCurrentIndex(0)
-            self.position_combo.setEnabled(False)
-
-            # 椭圆形扇形切片：线性模式控制是否从同一椭圆大小裁切
-            self.linear_switch.setEnabled(True)
-            self.linear_top_label.setText(self.tr("取每张照片的同一大小后拼接"))
-            self.linear_bottom_label.setText(self.tr("取每张照片的不同大小后拼接"))
-            self.linear_switch.setChecked(False)
-            self.refresh_linear_labels()
-
-        elif slice_type == self.tr("垂直S型曲线"):
-            # 垂直S型曲线：同一位置模式下可选左侧/居中/右侧；不同位置模式禁用
-            self.position_combo.clear()
-            self.position_combo.addItems([
-                self.tr("左侧"),
-                self.tr("居中"),
-                self.tr("右侧")
-            ])
-            # 恢复之前选择的位置（如果存在）
-            position_index = self.position_combo.findText(current_position)
-            if position_index >= 0:
-                self.position_combo.setCurrentIndex(position_index)
-            else:
-                self.position_combo.setCurrentIndex(1)  # 默认居中
-
-            # 垂直S型曲线：线性模式控制是否从同一竖向位置裁切
-            self.linear_switch.setEnabled(True)
-            self.linear_top_label.setText(self.tr("取每张照片的同一位置后拼接"))
-            self.linear_bottom_label.setText(self.tr("取每张照片的不同位置后拼接"))
-            self.linear_switch.setChecked(False)
-            self.refresh_linear_labels()
-
-        elif slice_type == self.tr("水平S型曲线"):
-            # 水平S型曲线：同一位置模式下可选顶部/居中/底部；不同位置模式禁用
-            self.position_combo.clear()
-            self.position_combo.addItems([
-                self.tr("顶部"),
-                self.tr("居中"),
-                self.tr("底部")
-            ])
-            # 恢复之前选择的位置（如果存在）
-            position_index = self.position_combo.findText(current_position)
-            if position_index >= 0:
-                self.position_combo.setCurrentIndex(position_index)
-            else:
-                self.position_combo.setCurrentIndex(1)  # 默认居中
-
-            # 水平S型曲线：线性模式控制是否从同一横向位置裁切
-            self.linear_switch.setEnabled(True)
-            self.linear_top_label.setText(self.tr("取每张照片的同一位置后拼接"))
-            self.linear_bottom_label.setText(self.tr("取每张照片的不同位置后拼接"))
-            self.linear_switch.setChecked(False)
-            self.refresh_linear_labels()
-
+            self.position_combo.setCurrentIndex(position_index if position_index >= 0 else 1)
         else:
-            # 其他切片类型：位置选项不可用
-            self.position_combo.clear()
             self.position_combo.addItem(self.tr("居中"))
             self.position_combo.setCurrentIndex(0)
-            self.position_combo.setEnabled(False)
+        self.position_combo.blockSignals(False)
 
-            # 环带类型不支持线性模式
-            self.linear_switch.setChecked(False)
-            self.linear_switch.setEnabled(False)
-            self.linear_top_label.setText("")
-            self.linear_bottom_label.setText(self.tr("该切片类型不使用此选项"))
-            self.refresh_linear_labels()
+        # 线性模式：可用性、上下说明文字按切片类型切换，切换类型后回到“同一位置”
+        self.linear_switch.setChecked(False)
+        self.linear_switch.setEnabled(linear_enabled)
+        self.linear_top_label.setText(self.tr(top_key) if top_key else "")
+        self.linear_bottom_label.setText(self.tr(bottom_key))
+        self.refresh_linear_labels()
 
         # 更新位置选项的启用状态（考虑线性模式）
         self.update_position_combo_state()
@@ -1484,15 +1426,11 @@ class TimesliceGUI(QMainWindow):
 
     def update_position_combo_state(self):
         """更新位置组合框的启用状态"""
-        slice_type = self.type_combo.currentText()
-        is_linear = self.linear_switch.isChecked()
-
-        # 垂直/水平切片以及垂直/水平 S 型曲线，在未启用线性模式时，位置选项才可用
-        if slice_type in [self.tr("垂直切片"), self.tr("水平切片"),
-                          self.tr("垂直S型曲线"), self.tr("水平S型曲线")] and not is_linear:
-            self.position_combo.setEnabled(True)
-        else:
-            self.position_combo.setEnabled(False)
+        position_kind = SLICE_CONTROL_SPEC.get(
+            self._current_slice_type(), DEFAULT_SLICE_CONTROLS)[0]
+        # 只有带位置方向的切片类型（垂直/水平及其 S 型）在未启用线性模式时位置选项才可用
+        self.position_combo.setEnabled(position_kind is not None
+                                       and not self.linear_switch.isChecked())
 
     def refresh_linear_labels(self):
         """根据开关状态高亮右侧对应的选项文字"""
@@ -1609,7 +1547,7 @@ class TimesliceGUI(QMainWindow):
             return
         if seq != self._preview_request_seq:
             return
-        status = self.tr("实时预览（使用前 {n} 张图片）").format(n=PREVIEW_MAX_IMAGES)
+        status = self.tr("实时预览（均匀抽样 {n} 张图片）").format(n=PREVIEW_MAX_IMAGES)
         if image is not None:
             pixmap = toqpixmap(image)
             if not pixmap.isNull():
@@ -1670,6 +1608,9 @@ class TimesliceGUI(QMainWindow):
         params = {
             'input_dir': input_dir,
             'output_dir': output_dir,
+            # 输出目录==输入目录时跳过本工具上次生成的成品，Worker 统计总数与
+            # run_timeslice 实际处理数才一致（进度条不虚高）
+            'skip_generated': self._same_input_output_dir(),
             'slice_type': slice_type,
             'position': position,
             'linear': self.linear_switch.isChecked(),

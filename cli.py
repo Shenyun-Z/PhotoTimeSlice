@@ -1,23 +1,16 @@
 import os
+import tempfile
+import traceback
 from pathlib import Path
 from typing import Callable, Optional
 from datetime import datetime
 
 from utils import (
     iter_images, get_sorted_image_paths, sanitize_filename, FIT_SCALE_CENTER,
+    FIT_STRATEGIES, SORT_OPTIONS, TIMESTAMP_SOURCES,
     build_output_exif, compute_timestamp, ensure_input_dir,
 )
-from slices import (
-    create_vertical_slice,
-    create_horizontal_slice,
-    create_circular_sector_slice,
-    create_elliptical_sector_slice,
-    create_elliptical_band_slice,
-    create_rectangular_band_slice,
-    create_circular_band_slice,
-    create_vertical_s_slice,
-    create_horizontal_s_slice
-)
+from slices import create_slice
 from i18n import Translator, get_translator as _cached_translator
 
 
@@ -65,8 +58,44 @@ def validate_slice_type(slice_type: str, lang: str = 'en') -> str:
     return slice_type
 
 
+def validate_sort_by(sort_by: str, lang: str = 'en') -> str:
+    """校验排序方式。拼错时不再静默退回自然排序，而是直接报错。"""
+    if sort_by not in SORT_OPTIONS:
+        translator = get_translator(lang)
+        raise ValueError(f"{translator.tr('不支持的排序方式:')} {sort_by}")
+    return sort_by
+
+
+def validate_timestamp_source(source: str, lang: str = 'en') -> str:
+    """校验时间戳来源。拼错时不再静默当成 last_modified，而是直接报错。"""
+    if source not in TIMESTAMP_SOURCES:
+        translator = get_translator(lang)
+        raise ValueError(f"{translator.tr('不支持的时间戳来源:')} {source}")
+    return source
+
+
+def validate_fit_strategy(fit_strategy: str, lang: str = 'en') -> str:
+    """校验尺寸适配策略。未知策略若在切片阶段才暴露会浪费前面的解码。"""
+    if fit_strategy not in FIT_STRATEGIES:
+        translator = get_translator(lang)
+        raise ValueError(f"{translator.tr('未知适配策略:')} {fit_strategy}")
+    return fit_strategy
+
+
 class OperationCancelled(Exception):
     """任务被用户主动取消时抛出。由进度回调链抛出，run_timeslice 识别并透传。"""
+
+
+class TimesliceError(Exception):
+    """切片/保存阶段的失败。
+
+    str(e) 只包含面向用户的简短原因（GUI 对话框直接展示）；
+    完整 traceback 放在 .detail 里，供日志/调试使用，不拼进异常文本。
+    """
+
+    def __init__(self, message: str, detail: str = ""):
+        super().__init__(message)
+        self.detail = detail
 
 
 def get_translator(lang: str) -> Translator:
@@ -127,6 +156,10 @@ def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: st
     extension = normalize_extension(extension, lang)
     # 切片类型校验：未知类型要在触碰文件系统之前就拒绝，避免先建出空输出目录
     validate_slice_type(slice_type, lang)
+    # 枚举参数校验：拼错时明确报错，不静默走默认分支
+    validate_sort_by(sort_by, lang)
+    validate_timestamp_source(timestamp_source, lang)
+    validate_fit_strategy(fit_strategy, lang)
 
     # 输入目录必须存在且确实是目录
     ensure_input_dir(input_dir, lang)
@@ -209,43 +242,29 @@ def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: st
     try:
         image_iter = iter_images(input_dir, sort_by, reverse, fit_strategy, fill_color, lang,
                                  skip_generated=same_dir)
-
-        if slice_type == "vertical":
-            result = create_vertical_slice(image_iter, position, linear, progress_callback=progress_callback, num_images=num_images)
-        elif slice_type == "horizontal":
-            result = create_horizontal_slice(image_iter, position, linear, progress_callback=progress_callback, num_images=num_images)
-        elif slice_type == "circular_sector":
-            result = create_circular_sector_slice(image_iter, linear, progress_callback=progress_callback, num_images=num_images)
-        elif slice_type == "elliptical_sector":
-            result = create_elliptical_sector_slice(image_iter, linear, progress_callback=progress_callback, num_images=num_images)
-        elif slice_type == "elliptical_band":
-            result = create_elliptical_band_slice(image_iter, progress_callback=progress_callback, num_images=num_images)
-        elif slice_type == "rectangular_band":
-            result = create_rectangular_band_slice(image_iter, progress_callback=progress_callback, num_images=num_images)
-        elif slice_type == "circular_band":
-            result = create_circular_band_slice(image_iter, progress_callback=progress_callback, num_images=num_images)
-        elif slice_type == "vertical_s":
-            result = create_vertical_s_slice(image_iter, position, linear, progress_callback=progress_callback, num_images=num_images)
-        elif slice_type == "horizontal_s":
-            result = create_horizontal_s_slice(image_iter, position, linear, progress_callback=progress_callback, num_images=num_images)
-        else:
-            raise ValueError(f"{translator.tr('未知切片类型:')} {slice_type}")
+        result = create_slice(slice_type, image_iter, position=position, linear=linear,
+                              progress_callback=progress_callback, num_images=num_images)
 
         # 检查 result 是否为 None
         if result is None:
-            raise Exception(f"{translator.tr('切片生成函数返回了 None，可能是内存不足或算法错误')}")
+            raise TimesliceError(translator.tr('切片生成函数返回了 None，可能是内存不足或算法错误'))
 
     except OperationCancelled:
         # 用户主动取消：透传，不包装成生成失败
         raise
+    except TimesliceError:
+        raise
     except Exception as e:
-        # 添加详细错误信息
-        import traceback
-        error_details = traceback.format_exc()
-        raise Exception(f"{translator.tr('生成切片失败:')}\n{str(e)}\n{error_details}")
+        # 完整 traceback 放进 .detail，异常文本只保留简短原因
+        raise TimesliceError(f"{translator.tr('生成切片失败:')}\n{str(e)}",
+                             detail=traceback.format_exc()) from e
 
-    # 保存图片：先写同目录临时文件再原子替换，避免中断/崩溃留下半个文件
-    tmp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
+    # 保存图片：先写同目录临时文件再原子替换，避免中断/崩溃留下半个文件。
+    # mkstemp 生成进程内唯一名，避免多线程同时处理同名输出时临时文件互相覆盖
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{output_path.name}.", suffix=".tmp",
+                                        dir=output_dir)
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
     # 成品写入 EXIF Software 标记，供下次识别（输出目录==输入目录时排除自身成品）
     output_exif = build_output_exif()
     try:
@@ -259,10 +278,10 @@ def run_timeslice(input_dir: str, output_dir: str, slice_type: str, position: st
         os.replace(tmp_path, output_path)
     except Exception as e:
         try:
-            if tmp_path.exists():
-                tmp_path.unlink()
+            tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
-        raise Exception(f"{translator.tr('保存图片失败:')} {str(e)}")
+        raise TimesliceError(f"{translator.tr('保存图片失败:')} {str(e)}",
+                             detail=traceback.format_exc()) from e
 
     return str(output_path)
